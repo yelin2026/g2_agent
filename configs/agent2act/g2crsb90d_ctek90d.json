@@ -1,0 +1,49 @@
+{
+ "schema_version": 2,
+ "name": "G2_crsB_90d_ctek90d",
+ "revision": "1",
+ "robot_type": "g2a_sim",
+ "source": "Offline usd-core extraction from genie_sim_assets/robot/G2_crsB_90d/robot_fix.usda (2026-11-25): gripper_{l,r}_center_link is 137.45 mm along arm_*_end_link +z; finger link1/link2 mesh bounds in the end-link frame: inner fingers z 123.0-170.4 mm, outer fingers z 106.2-153.5 mm, every finger 18.0 mm wide along x, fingers sit at +/-y (open/close axis). Joint idx32/idx72 outer_joint1 range [-0.91, 0] rad; command 0.0 = open, -0.91 = closed (passthrough, as used by tools/agent_bench.sh). Valid for this robot asset only.",
+ "tcp": {
+  "axes": "wrist_parallel",
+  "offset_m": {
+   "left": [
+    0,
+    0,
+    0.13745
+   ],
+   "right": [
+    0,
+    0,
+    0.13745
+   ]
+  }
+ },
+ "gripper_open_closed": {
+  "left": [
+   0.0,
+   -0.91
+  ],
+  "right": [
+   0.0,
+   -0.91
+  ]
+ },
+ "grasp_geometry_calibration": {
+  "frame": "tcp_approach_axis",
+  "tcp_axes": {
+   "approach": "+z",
+   "open_close": "y",
+   "pad_width": "x"
+  },
+  "fingertip_beyond_tcp_m": 0.0329,
+  "pad_contact_zone_m": {
+   "behind_tcp_m": 0.0313,
+   "beyond_tcp_m": 0.0329
+  },
+  "pad_width_m": 0.018,
+  "pad_thickness_m": 0.0504,
+  "geometry_basis": "Visual mesh axis-aligned bounds of the four finger links (gripper_*_inner/outer_link1/link2) relative to arm_*_end_link in the author pose of robot_fix.usda, measured from the TCP (gripper center link, 137.45 mm along +z). fingertip_beyond_tcp_m is the farthest finger mesh point beyond the TCP along the approach axis (inner fingers, about 32.9 mm); pad_contact_zone_m spans the finger meshes from about 31.3 mm behind to 32.9 mm beyond the TCP; pad_width_m is the finger span along the width axis (x, 18 mm); pad_thickness_m is the per-finger span along the open/close axis (y) in the author pose, not the runtime aperture. Not PhysX collision bodies or measured contact surfaces; they do not certify collision clearance, contact or grasp success.",
+  "source": "Offline usd-core extraction from genie_sim_assets/robot/G2_crsB_90d/robot_fix.usda (2026-11-25): gripper_{l,r}_center_link is 137.45 mm along arm_*_end_link +z; finger link1/link2 mesh bounds in the end-link frame: inner fingers z 123.0-170.4 mm, outer fingers z 106.2-153.5 mm, every finger 18.0 mm wide along x, fingers sit at +/-y (open/close axis). Joint idx32/idx72 outer_joint1 range [-0.91, 0] rad; command 0.0 = open, -0.91 = closed (passthrough, as used by tools/agent_bench.sh). Valid for this robot asset only."
+ }
+}
