@@ -71,7 +71,7 @@
   "endpoint": "http://127.0.0.1:18996/v1/messages",
   "api_key_env": null,
   "json_mode": false,
-  "reasoning_effort": "high",
+  "reasoning_effort": "medium",
   "reasoning_summary": null,
   "max_output_tokens": 32768,
   "timeout_s": 300,
