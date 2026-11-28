@@ -1,0 +1,23 @@
+{
+ "scene": "kosmo 家电店茶水间（genie_sim_assets/background/kosmo_appliances/genie_g2）",
+ "map": "configs/nav/maps/kosmo_teahouse",
+ "_doc": "语义地点：家具前的站位（底盘中心离台边约 0.44 m，车头朝家具），由 specs/kosmo/surfaces.json 的台面多边形算出（2026-11-28）。不是任务的参考站位：导航到这里后，模型再用 base_move 做 0.3 m 以内的微调。yaw 单位度。",
+ "places": {
+  "water_bar_y-3.0": {"pose": [-4.245, -3.0, 0], "desc": "in front of the long water-bar counter (east wall), south end, facing the counter (narrow aisle between the counter and the island wing: only sideways moves fit)", "aliases": ["water bar south"]},
+  "water_bar_y-2.4": {"pose": [-4.245, -2.4, 0], "desc": "in front of the water-bar counter, facing it (narrow aisle between the counter and the island wing: only sideways moves fit)"},
+  "water_bar_y-1.8": {"pose": [-4.3, -1.8, 0], "desc": "in front of the water-bar counter, facing it"},
+  "water_bar_y-1.2": {"pose": [-4.3, -1.2, 0], "desc": "in front of the water-bar counter, facing it"},
+  "water_bar_y-0.6": {"pose": [-4.3, -0.6, 0], "desc": "in front of the water-bar counter, facing it"},
+  "water_bar_y0.0": {"pose": [-4.3, 0.0, 0], "desc": "in front of the water-bar counter, facing it"},
+  "water_bar_y0.6": {"pose": [-4.3, 0.6, 0], "desc": "in front of the water-bar counter, facing it", "aliases": ["water bar north"]},
+  "booth_table_T09": {"pose": [-8.45, -6.29, -90], "desc": "open side of booth table T09 (along the south wall, west), facing the table", "aliases": ["T09"]},
+  "booth_table_T10": {"pose": [-6.44, -6.19, -90], "desc": "open side of booth table T10 (along the south wall, middle), facing the table", "aliases": ["T10"]},
+  "booth_table_T11": {"pose": [-4.33, -6.15, -90], "desc": "open side of booth table T11 (along the south wall, east), facing the table", "aliases": ["T11"]},
+  "booth_table_T07": {"pose": [-7.41, -2.35, 180], "desc": "open (east) side of free-standing booth table T07, facing west", "aliases": ["T07"]},
+  "booth_table_T08": {"pose": [-7.37, 2.6, 180], "desc": "open (east) side of free-standing booth table T08, facing west", "aliases": ["T08"]},
+  "island_sink_east": {"pose": [-4.94, 1.6, 180], "desc": "east side of the island with the sink, facing west"},
+  "island_wing_south": {"pose": [-5.4, -4.15, 90], "desc": "south side of the island wing counter, facing north"},
+  "south_corridor_east": {"pose": [-4.3, -4.9, null], "desc": "east end of the open corridor in front of the booth tables"},
+  "south_corridor_west": {"pose": [-8.5, -4.9, null], "desc": "west end of the open corridor in front of the booth tables"}
+ }
+}

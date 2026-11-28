@@ -1,0 +1,380 @@
+"""Agent2Act 加导航技能（navigate_to）的启动器：照常起 genie_sim 自带的 Agent2Act（scripts/serve_llm.py），在本进程里打补丁，
+genie_sim 和 Agent2Act 的源码都不改（同 tools/kosmo/a2a_oracle_serve.py 的做法）。要求配置里打开了 motion_backend.base_control
+（patches/agent2act_base_control.patch 的 base_move）。
+
+模型看到的接口（motion 决策里唯一的 waypoint）：
+  {"navigate_to": "booth_table_T10"}                      按地名（context.execution.base_control.navigation.places）
+  {"navigate_to": {"place": "water_bar_y-2.4", "yaw_deg": 10}}   地名 + 覆盖终点朝向（世界系，度）
+  {"navigate_to": [forward_m, left_m, yaw_rad]}          相对当前底盘的目标（base_link 系，距离不限，绕障碍由技能处理）
+  可以再带 "grippers"（拿着东西时保持合爪）。
+技能（navigation/navigator.py）：占据栅格上全局规划（外形含伸出的手臂和手里的东西）→ 局部避障 → 按速度 / 加速度限幅拆成小段，
+连续下发 POSE_DELTA；途中不调模型。空手时先把手臂收到导航姿态（NAV_TUCK，两臂都在底盘投影里）再走，拿着东西时手臂不动、限速。
+结束后在 recent_events 里加一条 navigation_finished（arrived / failed + 原因 + 终点误差），模型据此继续。
+
+环境变量：
+  NAV_MAP        栅格前缀（缺省 configs/nav/maps/kosmo_teahouse）
+  NAV_PLACES     地名表（缺省 configs/nav/places/kosmo_teahouse.json）
+  BMK_TARGET_FILE 钩子写的真值文件（定位用：底盘世界位姿；夹爪接触判断手里有没有东西）
+  NAV_ACTORS_FILE 导航道具状态文件（可选，动态障碍）
+  NAV_LOG        导航事件 jsonl（缺省不写）
+  NAV_TUCK       1（缺省）空手时先收手；0 不收
+  NAV_PARAMS     NavParams 覆盖（JSON）
+
+  cd /workspace/source/agent2act && PYTHONPATH=src python3.12 $CODE/tools/nav/a2a_nav_serve.py --config ... --port ...
+"""
+import json
+import math
+import os
+import runpy
+import sys
+import time
+from pathlib import Path
+
+CODE = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(CODE))
+
+from navigation.arm_fk import UrdfFK, find_urdf  # noqa: E402
+from navigation.footprint import CHASSIS, Footprint  # noqa: E402
+from navigation.grid import OccupancyGrid  # noqa: E402
+from navigation.navigator import NavParams, Navigator  # noqa: E402
+from navigation.places import Places  # noqa: E402
+from navigation.sources import ObstacleSource, TruthLocalizer, TruthObstacles, compose, relative, wrap  # noqa: E402
+
+MAP = os.environ.get("NAV_MAP") or str(CODE / "configs/nav/maps/kosmo_teahouse")
+PLACES = Places.load(os.environ.get("NAV_PLACES") or CODE / "configs/nav/places/kosmo_teahouse.json")
+TARGETS = os.environ.get("BMK_TARGET_FILE", "")
+LOG = os.environ.get("NAV_LOG", "")
+TUCK = os.environ.get("NAV_TUCK", "1") != "0"
+PARAMS = NavParams(**json.loads(os.environ["NAV_PARAMS"])) if os.environ.get("NAV_PARAMS") else NavParams()
+NAV_TUCK = [2.699052, -1.449331, -1.483798, -1.905969, -1.657605, -0.121615, -1.239675,
+            -2.699002, -1.448731, 1.483238, -1.905969, 1.657993, -0.122322, 1.239733]
+TUCK_S = 2.5
+MAX_REL_M = 15.0
+
+NAV_INSTRUCTIONS = """
+
+NAVIGATION SKILL
+context.execution.base_control.navigation is present: besides base_move you can call a navigation skill.
+A motion decision whose ONLY waypoint is {"navigate_to": <goal>} drives the base to the goal by itself: it
+plans a collision-free path on the store map (the footprint includes the arms and anything held), avoids
+obstacles and people, limits speed and acceleration (slower while holding an object), and reports back when
+it is done. <goal> is one of:
+  "<place name>"  — a named place from navigation.places (a standing spot in front of that furniture,
+                    facing it); {"place": "<name>", "yaw_deg": <world heading>} overrides the final heading;
+  [forward_m, left_m, yaw_rad] — a target relative to the CURRENT base pose, in the current base_link frame
+                    (same convention as base_move, but any distance; the skill finds the way around obstacles).
+The waypoint may also carry grippers (keep a grasp closed while carrying). While the skill runs you are not
+asked for decisions; afterwards recent_events contains a "navigation_finished" event with status arrived or
+failed, the reason and the remaining error. navigation.pose_world is the base pose on the store map
+(x, y in metres, heading in degrees) and every place lists its distance and bearing from the robot
+(bearing: degrees, positive = to the left of the current heading). Use navigate_to for any trip longer than
+about half a metre, around furniture, or out of sight; empty-handed, the skill first tucks both arms close
+to the body (re-plan arm motions after arriving). When holding an object, first lift it clear and pull it back
+above the base (close to the body): navigation is refused while the held object sticks out beyond the base
+footprint, because sideways moves in narrow aisles would scrape it on furniture. Use base_move only for final adjustments of a few
+decimetres in front of the target. A failed navigation is not a reason to stop: pick another place, a
+relative goal, or a base_move.
+"""
+
+
+def _log(**kw):
+    if not LOG:
+        return
+    kw.setdefault("wall", round(time.time(), 3))
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(kw, ensure_ascii=False, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)) + "\n")
+
+
+class NavState:
+    """一个 Agent2Act 进程同时只服务一个仿真（一个回合），导航任务放在模块级。"""
+
+    def __init__(self):
+        self.grid = OccupancyGrid.load(MAP)
+        urdf = find_urdf()
+        self.fk = UrdfFK(urdf) if urdf else None
+        self.loc = TruthLocalizer(TARGETS) if TARGETS else None
+        self.obs_src = TruthObstacles(self.loc, None, os.environ.get("NAV_ACTORS_FILE") or None) if self.loc else ObstacleSource()
+        self.job = None
+        self.pending = {}          # 本次决策生成的候选导航任务（五候选执行器会对每个候选都生成一次），按下发的那段选
+        self.last = None
+        self.n_jobs = 0
+        self.obs_joints = None
+        self.obs_body = None
+
+    def held(self):
+        tg = self.loc.last if self.loc else None
+        return Footprint.from_targets(tg).held_with_z() if tg else []
+
+    def footprint(self):
+        held = self.held()
+        if self.fk is not None and self.obs_joints is not None:
+            return Footprint.from_arm(self.fk, self.obs_joints, self.obs_body or [-0.85, 1.7, -0.85, 0.0, 0.0], held)
+        tg = self.loc.last if self.loc else None
+        return Footprint.from_targets(tg) if tg else Footprint()
+
+    def pose(self):
+        return self.loc.pose() if self.loc else None
+
+    def context(self):
+        """给模型看的导航上下文（放进 base_control.navigation）。"""
+        p = self.pose()
+        places = []
+        for d in PLACES.describe():
+            _, (x, y, yaw) = PLACES.resolve(d["name"])
+            e = {"name": d["name"], "desc": d["desc"]}
+            if p is not None:
+                e["distance_m"] = round(math.hypot(x - p[0], y - p[1]), 2)
+                e["bearing_deg"] = round(math.degrees(wrap(math.atan2(y - p[1], x - p[0]) - p[2])), 1)
+            places.append(e)
+        out = {"skill_waypoint": "navigate_to", "places": places,
+               "goal_forms": ["\"<place name>\"", "{\"place\": \"<name>\", \"yaw_deg\": <world heading>}",
+                              "[forward_m, left_m, yaw_rad] relative to the current base pose"],
+               "pose_world": None if p is None else [round(p[0], 3), round(p[1], 3), round(math.degrees(p[2]), 1)],
+               "holding_object": bool(self.held()),
+               "last_result": self.last}
+        return out
+
+
+NAV = None
+
+
+class NavJob:
+    def __init__(self, state: NavState, goal, label: str, grippers, obs, spec):
+        self.state = state
+        self.goal = goal
+        self.label = label
+        self.grippers = grippers
+        self.done = False
+        self.result = None
+        self.chunks = 0
+        self.t0 = time.time()
+        fp = state.footprint()
+        self.carrying = bool(fp.held)
+        x0, x1, y0, y1 = CHASSIS
+        outside = any(not (x0 <= q[0] <= x1 and y0 <= q[1] <= y1) for pts in fp.links.values() for q in pts) if fp.links else False
+        self.tuck = TUCK and not self.carrying and outside
+        self.tuck_from = list(obs.joints[:14])
+        self.arm_cmd = list(NAV_TUCK) if self.tuck else list(obs.joints[:14])   # 导航期间手臂保持的关节指令
+        self.nav = Navigator(state.grid, state.loc, state.footprint, state.obs_src, PARAMS,
+                             log=lambda e: _log(job=state.n_jobs, **e))
+        self.started = False
+
+    def summary(self):
+        return {"goal": self.label, "goal_world": [round(self.goal[0], 3), round(self.goal[1], 3),
+                                                   None if self.goal[2] is None else round(math.degrees(self.goal[2]), 1)],
+                **(self.result or {}), "chunks": self.chunks, "carrying": self.carrying}
+
+    def finish(self, status, reason="", info=None):
+        self.done = True
+        st = self.nav.stats or {}
+        p = self.state.pose()
+        err = None
+        if p is not None:
+            err = {"distance_m": round(math.hypot(self.goal[0] - p[0], self.goal[1] - p[1]), 3)}
+            if self.goal[2] is not None:
+                err["heading_deg"] = round(abs(math.degrees(wrap(self.goal[2] - p[2]))), 1)
+        self.result = {"status": status, "reason": reason, "remaining_error": err,
+                       "path_planned_m": st.get("planned_length_m"), "hops": st.get("hops"), "waits": st.get("waits"),
+                       "replans": st.get("replans"), "sim_s": st.get("issued_s"), "wall_s": round(time.time() - self.t0, 1)}
+        self.state.last = self.summary()
+        _log(event="job_finished", job=self.state.n_jobs, **self.state.last)
+
+    def next_chunk(self, obs, spec):
+        """下一段动作（ActionChunk）；导航结束返回 None。"""
+        from agent2act.domain.actions import hold_chunk
+        st = self.state
+        st.obs_joints, st.obs_body = list(obs.joints[:14]), list(obs.body or [])
+        if self.tuck:
+            self.tuck = False
+            steps = int(math.ceil(TUCK_S / spec.dt_s))
+            ch = hold_chunk(obs, spec, steps=steps)
+            n = len(spec.left_joints)
+            for k in range(steps):
+                f = 0.5 - 0.5 * math.cos(math.pi * (k + 1) / steps)
+                q = [a + f * (b - a) for a, b in zip(self.tuck_from, NAV_TUCK)]
+                ch.left_arm[k], ch.right_arm[k] = q[:n], q[n:]
+            self._grip(ch)
+            # 零位移的底盘指令：整段下发（runtime 对带 base 的 chunk 不按 execute_steps 截断），底盘原地守住
+            ch.base = [[0.0, 0.0, 0.0] for _ in range(steps)]
+            ch.metadata.update(compiler="navigate_to", nav_phase="tuck_arms")
+            self.chunks += 1
+            _log(event="tuck", job=st.n_jobs, steps=steps)
+            return ch
+        if not self.started:
+            self.started = True
+            r = self.nav.start(self.goal, label=self.label)
+            if r.status == "failed":
+                self.finish("failed", r.reason)
+                return None
+        r = self.nav.step()
+        if r.status in ("arrived", "failed"):
+            self.finish(r.status, r.reason, r.info)
+            return None
+        steps = max(1, r.steps)
+        ch = hold_chunk(obs, spec, steps=min(steps, spec.max_chunk_steps))
+        n = len(spec.left_joints)
+        ch.left_arm = [list(self.arm_cmd[:n]) for _ in range(ch.steps)]
+        ch.right_arm = [list(self.arm_cmd[n:]) for _ in range(ch.steps)]
+        self._grip(ch)
+        if r.delta is not None:
+            ch.base = [list(r.delta) for _ in range(ch.steps)]
+        ch.metadata.update(compiler="navigate_to", nav_phase=r.status, nav_reason=r.reason)
+        self.chunks += 1
+        return ch
+
+    def _grip(self, ch):
+        if self.grippers is not None:
+            ch.grippers = [list(self.grippers) for _ in range(ch.steps)]
+
+
+def _resolve_goal(goal, pose):
+    """navigate_to 的目标 → (世界系 (x, y, yaw|None), 标签)。"""
+    from agent2act.domain.models import ContractError
+    if isinstance(goal, str) or (isinstance(goal, dict) and "place" in goal):
+        name = goal if isinstance(goal, str) else goal["place"]
+        r = PLACES.resolve(str(name))
+        if r is None:
+            raise ContractError(f"navigate_to: unknown place {name!r}; use one of navigation.places or a relative "
+                                "[forward_m, left_m, yaw_rad]")
+        key, (x, y, yaw) = r
+        if isinstance(goal, dict) and goal.get("yaw_deg") is not None:
+            yaw = math.radians(float(goal["yaw_deg"]))
+        return (x, y, yaw), key
+    if isinstance(goal, (list, tuple)) and len(goal) == 3 and all(isinstance(v, (int, float)) for v in goal):
+        if pose is None:
+            raise ContractError("navigate_to: base pose unavailable for a relative goal; use base_move")
+        if math.hypot(goal[0], goal[1]) > MAX_REL_M:
+            raise ContractError(f"navigate_to: relative goal farther than {MAX_REL_M} m")
+        x, y, yaw = compose(pose, [float(v) for v in goal])
+        return (x, y, yaw), f"relative[{goal[0]:.2f},{goal[1]:.2f},{goal[2]:.2f}]"
+    raise ContractError("navigate_to must be a place name, {\"place\": name, \"yaw_deg\": deg} or [forward_m, left_m, yaw_rad]")
+
+
+def _patch():
+    global NAV
+    NAV = NavState()
+    from agent2act.adapters.motion import base as basemod
+    from agent2act.adapters.planners import responses
+    from agent2act.application import runtime as rtmod
+    from agent2act.domain.models import ContractError
+
+    responses.BASE_INSTRUCTIONS = responses.BASE_INSTRUCTIONS + NAV_INSTRUCTIONS
+
+    orig_describe = basemod.BaseMotionExecutor.describe
+
+    def describe(self):
+        d = orig_describe(self)
+        try:
+            d["base_control"]["navigation"] = NAV.context()
+        except Exception as e:                      # 上下文出错不能拖垮规划
+            d["base_control"]["navigation"] = {"error": f"{type(e).__name__}: {e}"}
+        return d
+
+    basemod.BaseMotionExecutor.describe = describe
+
+    orig_generate = basemod.BaseMotionExecutor.generate
+
+    def generate(self, observation, decision):
+        motion = decision.motion
+        wps = motion.get("waypoints") if isinstance(motion, dict) else None
+        if not isinstance(wps, list) or not any(isinstance(w, dict) and "navigate_to" in w for w in wps):
+            return orig_generate(self, observation, decision)
+        if len(wps) != 1:
+            raise ContractError("navigate_to must be the only waypoint of its decision")
+        w = wps[0]
+        extra = set(w) - {"navigate_to", "grippers"}
+        if extra:
+            raise ContractError(f"a navigate_to waypoint accepts only grippers besides navigate_to, not {sorted(extra)}")
+        NAV.obs_joints, NAV.obs_body = list(observation.joints[:14]), list(observation.body or [])
+        goal, label = _resolve_goal(w["navigate_to"], NAV.pose())
+        grippers = [float(v) for v in w["grippers"]] if w.get("grippers") is not None else None
+        if grippers is None and observation.issued_gripper_targets is not None:
+            grippers = list(observation.issued_gripper_targets)
+        fp_now = NAV.footprint()
+        x0, x1, y0, y1 = CHASSIS
+        tol = 0.06      # 允许伸出底盘投影 6 cm（kosmo 收手姿态右手拿橘子时橘子前缘在 0.41 m）
+        out = [h for h in fp_now.held if not (x0 - tol <= h[0] - h[2] / 2 and h[0] + h[2] / 2 <= x1 + tol
+                                              and y0 - tol <= h[1] - h[3] / 2 and h[1] + h[3] / 2 <= y1 + tol)]
+        if out and os.environ.get("NAV_CARRY_CHECK", "1") != "0":
+            # 拿着东西、东西伸在底盘投影外面（常见：抓完还举在柜台 / 货架上方）时不走：窄道里横移会让它刮到家具
+            #（2026-11-28 K02 L1：橘子举在水吧台上方就开走，在柜台尽头被刮掉）
+            h = out[0]
+            raise ContractError(
+                f"navigate_to refused: the held object is {h[0]:.2f} m forward / {h[1]:.2f} m left of the base centre, outside "
+                f"the base footprint (x {x0:.2f}..{x1:.2f}, y {y0:.2f}..{y1:.2f} m). First lift it clear and pull it back "
+                "close to the body (above the base, e.g. forward <= 0.35 m and |left| <= 0.3 m), then navigate.")
+        NAV.n_jobs += 1
+        job = NavJob(NAV, goal, label, grippers, observation, self.spec)
+        _log(event="job_start", job=NAV.n_jobs, goal=goal, label=label, pose=NAV.pose(), tuck=job.tuck,
+             carrying=job.carrying, footprint=NAV.footprint().describe())
+        ch = job.next_chunk(observation, self.spec)
+        if ch is None:
+            raise ContractError(f"navigate_to {label}: {job.result['status']} ({job.result['reason']}); "
+                                "choose another place, a relative goal or base_move")
+        NAV.pending[NAV.n_jobs] = job
+        ch.metadata["nav_job_id"] = NAV.n_jobs
+        return ch
+
+    basemod.BaseMotionExecutor.generate = generate
+
+    orig_step = rtmod.AgentRuntime.step
+
+    def step(self, obs):
+        job = NAV.job
+        key = (*obs.episode_key, obs.instruction)
+        if job is not None and key != self.episode_key:
+            NAV.job = job = None
+            NAV.last = None
+        if job is not None and not job.done and not obs.done:
+            from dataclasses import replace
+            if self._last_issued is not None:
+                obs = replace(obs, issued_gripper_targets=list(self._last_issued.grippers[-1]),
+                              issued_body_targets=list(self._last_issued.body[-1]) if self._last_issued.body else None)
+            try:
+                ch = job.next_chunk(obs, self.spec)
+            except Exception as e:
+                job.finish("failed", f"error: {type(e).__name__}: {e}")
+                ch = None
+            if ch is not None:
+                self.sequence += 1
+                self.validator.validate(ch, obs)
+                ch.metadata.update(sequence=self.sequence, mode="motion", planner_status="continue",
+                                   issued_steps=ch.steps, generated_steps=ch.steps)
+                self._last_issued = ch
+                self._last_observed = obs
+                self.event_sink({"episode": self.episode_key, "sequence": self.sequence, "status": "navigation_step",
+                                 "nav_phase": ch.metadata.get("nav_phase"), "steps": ch.steps,
+                                 "base": ch.base[-1] if ch.base else None})
+                return ch
+            NAV.job = None
+            self._record({"status": "navigation_finished", **job.summary(),
+                          "meaning": "Result of the navigate_to skill. pose_world and places in "
+                                     "base_control.navigation are updated; re-estimate object positions from the "
+                                     "new images before reaching."})
+        NAV.pending = {}
+        ch = orig_step(self, obs)
+        jid = (ch.metadata or {}).get("nav_job_id") if ch is not None else None
+        if jid is not None and jid in NAV.pending:
+            NAV.job = NAV.pending[jid]               # 真正下发的那个候选
+            _log(event="job_issued", job=jid, label=NAV.job.label)
+        NAV.pending = {}
+        return ch
+
+    rtmod.AgentRuntime.step = step
+
+    orig_reset = rtmod.AgentRuntime.reset
+
+    def reset(self):
+        NAV.job = None
+        NAV.last = None
+        return orig_reset(self)
+
+    rtmod.AgentRuntime.reset = reset
+
+
+if __name__ == "__main__":
+    # 用法同 scripts/serve_llm.py；当前目录须是 genie_sim 的 source/agent2act（PYTHONPATH=src）
+    sys.path.insert(0, "src")
+    _patch()
+    sys.argv = ["serve_llm.py"] + sys.argv[1:]
+    runpy.run_path("scripts/serve_llm.py", run_name="__main__")
