@@ -19,6 +19,7 @@ genie_sim 和 Agent2Act 的源码都不改（同 tools/kosmo/a2a_oracle_serve.py
   NAV_LOG        导航事件 jsonl（缺省不写）
   NAV_TUCK       1（缺省）空手时先收手；0 不收
   NAV_PARAMS     NavParams 覆盖（JSON）
+  NAV_BASE_MOVE_CHECK  1（缺省）：base_move 也按地图和外形查，会撞家具就拒绝；0 关
   NAV_FAST_FILE  导航进行中的标志文件（和仿真端 BMK_NAV_FAST_FILE 同一个路径）：导航期间仿真不取图、不等落稳
 
   cd /workspace/source/agent2act && PYTHONPATH=src python3.12 $CODE/tools/nav/a2a_nav_serve.py --config ... --port ...
@@ -265,6 +266,36 @@ def _resolve_goal(goal, pose):
     raise ContractError("navigate_to must be a place name, {\"place\": name, \"yaw_deg\": deg} or [forward_m, left_m, yaw_rad]")
 
 
+def _check_base_move(observation, bm):
+    """base_move 也按地图和外形查一遍：扫过的区域会撞家具就拒绝（2026-11-28 K02 L2：导航到 T09 站位后，
+    模型又 base_move 前进 0.5 m，把底盘撞上卡座桌翻倒）。只拦“会比现在更贴近、且贴到 1 cm 以内”的移动，
+    已经贴着障碍时往外退不受影响。"""
+    from agent2act.domain.models import ContractError
+    pose = NAV.pose()
+    if pose is None or not isinstance(bm, (list, tuple)) or len(bm) != 3:
+        return
+    NAV.obs_joints, NAV.obs_body = list(observation.joints[:14]), list(observation.body or [])
+    fp = NAV.footprint()
+    target = compose(pose, [float(v) for v in bm])
+    here = Navigator.motion_clearance(NAV.grid, fp, pose, pose)
+    c = Navigator.motion_clearance(NAV.grid, fp, pose, target)
+    if c < min(0.01, here) - 1e-6 or (c < 0.01 and c < here - 0.005):
+        # 沿这个方向最多还能走多远（按 2 cm 一步试）
+        free = 0.0
+        d = math.hypot(bm[0], bm[1])
+        for k in range(1, int(d / 0.02) + 1):
+            f = k * 0.02 / d
+            t2 = compose(pose, [f * bm[0], f * bm[1], f * bm[2]])
+            if Navigator.motion_clearance(NAV.grid, fp, pose, t2) < min(0.01, here):
+                break
+            free = k * 0.02
+        _log(event="base_move_refused", base_move=list(bm), clearance=c, here=here, free_m=free)
+        raise ContractError(
+            f"base_move {list(bm)} refused: on the store map the robot (base, arms and anything held) would hit "
+            f"furniture along this move (clearance {c:.3f} m). At most about {free:.2f} m is free in that direction; "
+            "use a shorter move or reach with the arm instead.")
+
+
 def _patch():
     global NAV
     NAV = NavState()
@@ -292,6 +323,9 @@ def _patch():
     def generate(self, observation, decision):
         motion = decision.motion
         wps = motion.get("waypoints") if isinstance(motion, dict) else None
+        if isinstance(wps, list) and len(wps) == 1 and isinstance(wps[0], dict) and wps[0].get("base_move") is not None \
+                and os.environ.get("NAV_BASE_MOVE_CHECK", "1") != "0":
+            _check_base_move(observation, wps[0]["base_move"])
         if not isinstance(wps, list) or not any(isinstance(w, dict) and "navigate_to" in w for w in wps):
             return orig_generate(self, observation, decision)
         if len(wps) != 1:
