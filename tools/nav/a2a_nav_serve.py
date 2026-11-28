@@ -19,6 +19,7 @@ genie_sim 和 Agent2Act 的源码都不改（同 tools/kosmo/a2a_oracle_serve.py
   NAV_LOG        导航事件 jsonl（缺省不写）
   NAV_TUCK       1（缺省）空手时先收手；0 不收
   NAV_PARAMS     NavParams 覆盖（JSON）
+  NAV_FAST_FILE  导航进行中的标志文件（和仿真端 BMK_NAV_FAST_FILE 同一个路径）：导航期间仿真不取图、不等落稳
 
   cd /workspace/source/agent2act && PYTHONPATH=src python3.12 $CODE/tools/nav/a2a_nav_serve.py --config ... --port ...
 """
@@ -49,6 +50,19 @@ PARAMS = NavParams(**json.loads(os.environ["NAV_PARAMS"])) if os.environ.get("NA
 NAV_TUCK = [2.699052, -1.449331, -1.483798, -1.905969, -1.657605, -0.121615, -1.239675,
             -2.699002, -1.448731, 1.483238, -1.905969, 1.657993, -0.122322, 1.239733]
 TUCK_S = 2.5
+FAST_FILE = os.environ.get("NAV_FAST_FILE", "")   # 导航进行中时存在的标志文件：仿真端（bmk/adapters/geniesim_nav_fast.py）据此不取图、不等落稳
+
+
+def _fast(on: bool) -> None:
+    if not FAST_FILE:
+        return
+    try:
+        if on:
+            open(FAST_FILE, "w").write(str(time.time()))
+        elif os.path.exists(FAST_FILE):
+            os.remove(FAST_FILE)
+    except OSError:
+        pass
 MAX_REL_M = 15.0
 
 NAV_INSTRUCTIONS = """
@@ -177,6 +191,7 @@ class NavJob:
                        "path_planned_m": st.get("planned_length_m"), "hops": st.get("hops"), "waits": st.get("waits"),
                        "replans": st.get("replans"), "sim_s": st.get("issued_s"), "wall_s": round(time.time() - self.t0, 1)}
         self.state.last = self.summary()
+        _fast(False)
         _log(event="job_finished", job=self.state.n_jobs, **self.state.last)
 
     def next_chunk(self, obs, spec):
@@ -356,6 +371,7 @@ def _patch():
         jid = (ch.metadata or {}).get("nav_job_id") if ch is not None else None
         if jid is not None and jid in NAV.pending:
             NAV.job = NAV.pending[jid]               # 真正下发的那个候选
+            _fast(True)
             _log(event="job_issued", job=jid, label=NAV.job.label)
         NAV.pending = {}
         return ch
@@ -367,6 +383,7 @@ def _patch():
     def reset(self):
         NAV.job = None
         NAV.last = None
+        _fast(False)
         return orig_reset(self)
 
     rtmod.AgentRuntime.reset = reset
