@@ -371,6 +371,18 @@ def _patch():
 
     rtmod.AgentRuntime.reset = reset
 
+    # 导航进行中的请求不写 trace（每个请求带 3 路相机 + 深度约 5 MB，导航一段几十个请求全写盘；2026-11-28 K02 L0
+    # 导航 34.7 仿真秒用了 1918 s 墙钟）。导航结果照常进 agent2act.jsonl 和 nav_log.jsonl
+    from agent2act.service import session as sesmod
+    orig_handle = sesmod.AgentSession.handle
+
+    def handle(self, request):
+        if NAV.job is not None and not NAV.job.done and os.environ.get("NAV_TRACE", "0") != "1":
+            return self._handle(request)
+        return orig_handle(self, request)
+
+    sesmod.AgentSession.handle = handle
+
 
 if __name__ == "__main__":
     # 用法同 scripts/serve_llm.py；当前目录须是 genie_sim 的 source/agent2act（PYTHONPATH=src）
