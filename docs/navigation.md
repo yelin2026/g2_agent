@@ -359,7 +359,16 @@ bash tools/nav/p110_a2a_nav.sh g2crsb90d_gemini4argon.json configs/kosmo_g2m/ope
 - **结论**：
   - 第 1 项有用，伺服平稳、不过冲。Agent2Act 回合脚本已缺省打开；导航技能自己已经拆小段，开不开差别不大。
   - 第 2 项配上“同一物理步取观测”后可用：每次决策少等 20–30%，一致性检查 0 次报错。genie_sim 是共享工作区，所以仍是显式开关：`BMK_SETTLE_CHASSIS_TOL='0.02,1.0,0.03'`。
-- **顺带发现的耗时大头（两组都有，和这两项无关）**：模型说“任务完成 / 放弃”但判定没过时（比如橘子放到 T11 而不是目标桌），回合不结束，每 10–20 min 再问一次模型，一直空转到 5400 步上限，一回合白耗 30–60 min（11-29 十个回合里 4 个）。
+- **宣布完成后空转（11-29 已修）**：
+  - 现象：模型宣布“完成 / 放弃”但判定没过时，Agent2Act 下发 1000 步原地保持（约 40 仿真秒，P110 上约 18 分钟墙钟），然后再问模型、再保持，一直空转到 5400 步上限。11-29 十个回合里 4 个这样，每个白耗 30–60 min。
+  - 例子：A 组 L0 橘子确实放在目标桌 T11 上，但判定卡的 `carried`（拿着走）没成立（运送途中 `holding` 掉了一次），所以 `placed` 不算。这是判定那边的问题，另记。
+  - 修法：`a2a_nav_serve.py` 在规划器宣布完成 / 放弃时写 `POLICY_DONE_FILE`；钩子（`geniesim_launch._policy_done`，`BMK_POLICY_DONE_FILE`）看到后再等 5 仿真秒（`BMK_POLICY_DONE_GRACE_S`）。判定成功就照常成功，否则判失败结束，`end_reason = policy_complete_unverified / policy_abandon`。
+  - 开关：`a2a_nav_episode.sh` 缺省开，`POLICY_DONE=0` 关。单测 `tests/test_policy_done.py`。
+  - 复测（`a2anav_pdone_k02`，Gemini Argon low K02 L0–L4，四项全开）：成功 2/5，墙钟中位 **15 min**（上一轮 39–49 min）。
+    - L0 / L1 宣布完成后判定在 5 s 内判成功，当场结束。
+    - L4 是真超时（反复抓不住）。
+    - L2 / L3 跌倒是已知的水吧台过道地图量不出余量：导航无路，模型手动开底盘撞倒。
+    - “宣布完成但判定不过”这一支这轮没碰到，只有单测覆盖。
 
 ## 6. 限制和后续
 

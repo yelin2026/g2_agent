@@ -20,6 +20,7 @@ genie_sim 和 Agent2Act 的源码都不改（同 tools/kosmo/a2a_oracle_serve.py
   NAV_TUCK       1（缺省）空手时先收手；0 不收
   NAV_PARAMS     NavParams 覆盖（JSON）
   NAV_BASE_MOVE_CHECK  1（缺省）：base_move 也按地图和外形查，会撞家具就拒绝；0 关
+  POLICY_DONE_FILE 规划器宣布完成 / 放弃时写的文件（和仿真端 BMK_POLICY_DONE_FILE 同一个路径）：钩子据此不空转
   NAV_FAST_FILE  导航进行中的标志文件（和仿真端 BMK_NAV_FAST_FILE 同一个路径）：导航期间仿真不取图、不等落稳
 
   cd /workspace/source/agent2act && PYTHONPATH=src python3.12 $CODE/tools/nav/a2a_nav_serve.py --config ... --port ...
@@ -296,6 +297,21 @@ def _check_base_move(observation, bm):
             "use a shorter move or reach with the arm instead.")
 
 
+def _policy_done(rt, ch) -> None:
+    """规划器宣布完成 / 放弃（Agent2Act 下发原地保持块，metadata.status = planner_complete_unverified / planner_abandoned）
+    时写 POLICY_DONE_FILE（和仿真端 BMK_POLICY_DONE_FILE 同一个路径）：钩子再等几秒判定，没过就判失败结束回合，
+    不再一遍遍保持 1000 步空转到 t_max。"""
+    path = os.environ.get("POLICY_DONE_FILE")
+    st = (ch.metadata or {}).get("status") if ch is not None else None
+    if not path or st not in ("planner_complete_unverified", "planner_abandoned") or os.path.exists(path):
+        return
+    status = "complete" if st == "planner_complete_unverified" else "abandon"
+    with open(path + ".tmp", "w") as f:
+        json.dump({"status": status, "sequence": rt.sequence, "wall": time.time()}, f)
+    os.replace(path + ".tmp", path)
+    _log(event="policy_done", status=status, sequence=rt.sequence)
+
+
 def _patch():
     global NAV
     NAV = NavState()
@@ -402,6 +418,7 @@ def _patch():
                                      "new images before reaching."})
         NAV.pending = {}
         ch = orig_step(self, obs)
+        _policy_done(self, ch)
         jid = (ch.metadata or {}).get("nav_job_id") if ch is not None else None
         if jid is not None and jid in NAV.pending:
             NAV.job = NAV.pending[jid]               # 真正下发的那个候选
