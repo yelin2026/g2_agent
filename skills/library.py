@@ -83,6 +83,8 @@ class SkillConfig:
     cart_tol_deg: float = 6.0
     cart_max_iters: int = 80
     image_max_side: Optional[int] = 640
+    # 逆解时这些关节离限位至少留多少（关节序号从 0 起 → 弧度）。G2 肩部 2 号关节贴限位 = 肘部内收顶躯干
+    ik_joint_margin: dict = field(default_factory=lambda: {"1": 0.25})
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> "SkillConfig":
@@ -486,7 +488,8 @@ def skill_open_articulated(ctx, R: dict):
     obs = yield ch
     ch, rot0 = compile_move(ctx, obs, arm, G0, rot0, slow=True, allow_flip=False, what="reach the handle")
     obs = yield ch
-    check_arrival(ctx, obs, arm, G0, rot0, "reach the handle")
+    # 最后贴上把手时指尖会碰到门面 / 把手，停在差几厘米处是正常的：放宽到 6 cm，抓没抓住由合爪后的开合判断
+    check_arrival(ctx, obs, arm, G0, rot0, "reach the handle", tol_m=0.06, tol_deg=ctx.cfg.track_tol_deg)
     obs = yield set_grip(ctx, obs, arm, cfg.gripper_closed)
     g = grip_value(ctx, obs, arm)
     if cfg.is_empty(g):

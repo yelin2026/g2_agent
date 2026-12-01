@@ -193,7 +193,7 @@ def fit_plane(points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 def surface_normal(cam, depth: DepthImage, u: float, v: float, radius_px: int = 40,
-                   exclude_px: int = 4, inlier_m: float = 0.006, gate_m: float = 0.12):
+                   exclude_px: int = 4, inlier_m: float = 0.004, gate_m: float = 0.05):
     """像素 (u, v) 周围一圈（去掉中心 exclude_px，把手杆本身凸出来）的深度点拟合平面：(单位法向（朝相机）, 平面上一点)。
     点不够返回 None。u, v 是深度图像素；cam 要有 backproject(u, v, z)（深度图像素）和 T（光学系 → base_link）。"""
     zc = depth.sample(u, v, radius=2)
@@ -206,7 +206,8 @@ def surface_normal(cam, depth: DepthImage, u: float, v: float, radius_px: int = 
             if max(abs(du), abs(dv)) < exclude_px:
                 continue
             z = depth.sample(u + du, v + dv, radius=0)
-            # 只要和中心差不多远的点：把手常在门边上，一圈里会混进门外的背景 / 柜体侧面
+            # 只要和中心差不多远的点（±5 cm）：把手常在门边上，一圈里会混进门外的背景 / 柜体侧面；
+            # 微波炉门大半是玻璃窗，深度透过玻璃看到炉腔里面（远 10–30 cm），也要排除（12-01 K01 法向偏 8°）
             if z is None or abs(z - zc) > gate_m:
                 continue
             pts.append(cam.backproject(u + du, v + dv, z))

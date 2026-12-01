@@ -116,6 +116,11 @@ class A2ACtx:
                      motion={"frame": "base_link", "waypoints": waypoints})
         try:
             ch = self.base_exec.executor.generate(obs, d)
+            bad = self._margin_violation(ch)
+            if bad:
+                # 逆解落在“肘部内收”的分支：2 号关节贴着限位，仿真里肘部顶到躯干、关节停在 -1.78（指令 -2.06），
+                # 手差 9 cm / 16°（2026-12-01 K01 技能参考解 5/5 都这样；参考解 orange_ik.py 同一个坑）→ 多初值换一支
+                raise ContractError(f"IK branch too close to joint limits ({bad})")
             STATE.last_cmd = {"left": list(ch.left_arm[-1]), "right": list(ch.right_arm[-1])}
         except ContractError as e:
             # 局部逆解（从当前关节角出发）不收敛：多初值重解，按关节插值走过去（同参考解 tools/kosmo/g2m/orange_ik.py：
@@ -123,6 +128,25 @@ class A2ACtx:
             ch = self._multiseed(obs, waypoints, e)
         ch.metadata["compiler"] = "skill:" + str(ch.metadata.get("compiler"))
         return ch
+
+    def _margin_ok(self, q_arm, side):
+        lims = self.base_exec.executor.spec.joint_limits
+        n = len(self.spec.left_joints)
+        lim = lims[:n] if side == "left" else lims[n:2 * n]
+        for j, m in (self.cfg.ik_joint_margin or {}).items():
+            j = int(j)
+            lo, hi = lim[j]
+            if q_arm[j] - lo < m or hi - q_arm[j] < m:
+                return f"joint{j + 1}={q_arm[j]:.3f} within {m} of [{lo:.3f}, {hi:.3f}]"
+        return None
+
+    def _margin_violation(self, ch):
+        for side, rows in (("left", ch.left_arm), ("right", ch.right_arm)):
+            for row in rows[::max(1, len(rows) // 8)] + rows[-1:]:
+                bad = self._margin_ok(row, side)
+                if bad:
+                    return f"{side} {bad}"
+        return None
 
     def _multiseed(self, obs, waypoints, err):
         from agent2act.domain.actions import body_start
@@ -159,7 +183,7 @@ class A2ACtx:
             except ContractError:
                 continue
             margin = min(min(v - lo, hi - v) for v, (lo, hi) in zip(q[sl], lims[sl]))
-            if margin < 0.03:
+            if margin < 0.03 or self._margin_ok(q[sl], side):
                 continue
             cost = sum(abs(a - b) for a, b in zip(q[sl], q0[sl])) - 2.0 * min(margin, 0.3)
             if best is None or cost < best[0]:
