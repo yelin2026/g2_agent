@@ -1,0 +1,12 @@
+{
+ "_doc": "A 轨技能参数（skills/library.py SkillConfig），移动版 G2 · 90d 夹爪（g2crsb90d）。夹爪中心在末端 +z 137.45 mm（configs/agent2act/g2crsb90d_ctek90d.json）；0 全开、-0.91 全合。retract_joints = genie_sim open_the_door_g2_90d 开局姿态。",
+ "tcp_offset": {"left": [0.0, 0.0, 0.13745], "right": [0.0, 0.0, 0.13745]},
+ "gripper_open": 0.0,
+ "gripper_closed": -0.91,
+ "empty_tol": 0.03,
+ "track_tol_m": 0.03,
+ "pregrasp_m": 0.12,
+ "lift_m": 0.10,
+ "door_radius_prior_m": 0.35,
+ "door_step_deg": 10.0
+}

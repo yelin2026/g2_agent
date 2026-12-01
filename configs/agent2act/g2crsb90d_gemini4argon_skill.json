@@ -1,0 +1,319 @@
+{
+ "embodiment": {
+  "path": "g2crsb90d_ctek90d.json"
+ },
+ "execution": {
+  "allowed_modes": [
+   "motion"
+  ],
+  "body_execute_steps": 50,
+  "complete_hold_steps": 1000,
+  "execute_steps": 45,
+  "history": {
+   "interval": 1,
+   "last_n": 1,
+   "resolution": {
+    "hand_left": [
+     640,
+     528
+    ],
+    "head": [
+     640,
+     400
+    ]
+   }
+  },
+  "max_motion_continuations": 0,
+  "max_replans": 2,
+  "memory_size": 12,
+  "mode": "motion",
+  "motion_frame": "base_link",
+  "motion_frame_axes": [
+   "forward",
+   "left",
+   "up"
+  ],
+  "need_depth": true,
+  "retry_ik_exhaustion": true,
+  "terminal_on_planning_exhaustion": false
+ },
+ "logging": {
+  "format": "text"
+ },
+ "motion": {
+  "min_duration_s": 0.0,
+  "min_gripper_duration_s": 0.0,
+  "speed_fraction": 1.0,
+  "target_hold_s": 0.0
+ },
+ "motion_backend": {
+  "accept_rotation_rad": 0.02,
+  "accept_translation_m": 0.01,
+  "frame": "base_link",
+  "left_link": "arm_l_end_link",
+  "path": "../geniesim_benchmark/src/geniesim_benchmark/app/robot_cfg/G2_crsB_90D/G2_crsB_90D.urdf",
+  "right_link": "arm_r_end_link",
+  "type": "urdf_joint",
+  "waist_settle_s": 1.5,
+  "waist_yaw_joint": "idx05_body_joint5",
+  "base_control": {
+   "max_translation_m": 1.5,
+   "max_rotation_rad": 3.14159,
+   "linear_speed_m_s": 0.5,
+   "angular_speed_rad_s": 0.8,
+   "min_duration_s": 1.0,
+   "settle_s": 1.0
+  }
+ },
+ "planner": {
+  "type": "gemini",
+  "model": "gemini-4-argon",
+  "endpoint": "http://127.0.0.1:19800/v1beta/models/gemini-4-argon:generateContent",
+  "api_key_env": null,
+  "json_mode": false,
+  "reasoning_effort": "medium",
+  "reasoning_summary": null,
+  "max_output_tokens": 32768,
+  "timeout_s": 300,
+  "compact_motion_context": true,
+  "concise_tracking_feedback": true,
+  "current_observation_only": true,
+  "decision_history_turns": 6,
+  "diagnostic_mode": true,
+  "enable_depth_measurement": false,
+  "enable_raw_depth_query": false,
+  "history_frames": 0,
+  "image_max_side": 640,
+  "image_quality": 85,
+  "max_retries": 20,
+  "retry_backoff_s": 1,
+  "retry_max_delay_s": 60,
+  "rgb_camera_calibration": {
+   "hand_left": {
+    "camera_to_mount": [
+     [
+      -2.8709229270041892e-08,
+      0.8660253894300558,
+      0.5000000248625202,
+      0.07295094421102691
+     ],
+     [
+      0.9999999999999949,
+      7.407402258797581e-08,
+      -7.088150656236219e-08,
+      0.0004832366476250627
+     ],
+     [
+      -9.842219737204411e-08,
+      0.5000000248625156,
+      -0.8660253894300534,
+      0.09705782912649752
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "intrinsics": {
+     "width": 1280,
+     "height": 1056,
+     "fx": 656.9983475505534,
+     "fy": 656.9983475505534,
+     "cx": 640.0,
+     "cy": 528.0,
+     "k1": 0.0,
+     "k2": 0.0,
+     "k3": 0.0,
+     "k4": 0.0,
+     "k5": 0.0,
+     "k6": 0.0,
+     "p1": 0.0,
+     "p2": 0.0
+    },
+    "mount_frame": "arm_l_end_link"
+   },
+   "hand_right": {
+    "camera_to_mount": [
+     [
+      -1.589456453121585e-07,
+      0.8660254832572717,
+      0.4999998623489663,
+      0.0729509623614271
+     ],
+     [
+      0.9999999999999388,
+      2.9325776021599943e-07,
+      -1.9004614902418395e-07,
+      0.00048326680156929314
+     ],
+     [
+      -3.1121364796330573e-07,
+      0.4999998623489053,
+      -0.8660254832572652,
+      0.09705781533409086
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "intrinsics": {
+     "width": 1280,
+     "height": 1056,
+     "fx": 656.9983475505534,
+     "fy": 656.9983475505534,
+     "cx": 640.0,
+     "cy": 528.0,
+     "k1": 0.0,
+     "k2": 0.0,
+     "k3": 0.0,
+     "k4": 0.0,
+     "k5": 0.0,
+     "k6": 0.0,
+     "p1": 0.0,
+     "p2": 0.0
+    },
+    "mount_frame": "arm_r_end_link"
+   },
+   "head": {
+    "camera_to_mount": [
+     [
+      0.00616270535643515,
+      0.413916670380296,
+      -0.9102939146473407,
+      0.10237000000000002
+     ],
+     [
+      -0.9999343483659263,
+      -0.006243205597576296,
+      -0.009608399548178215,
+      0.02375
+     ],
+     [
+      -0.009660228812031213,
+      0.9102933660997188,
+      0.41385102103793714,
+      0.10255999999999998
+     ],
+     [
+      0.0,
+      0.0,
+      0.0,
+      1.0
+     ]
+    ],
+    "intrinsics": {
+     "cx": 319.90093994140625,
+     "cy": 201.29141235351562,
+     "fx": 306.69110107421875,
+     "fy": 306.5507507324219,
+     "height": 400,
+     "k1": -0.031128238886594772,
+     "k2": 0.03271407261490822,
+     "k3": -0.011283845640718937,
+     "k4": 0.0,
+     "k5": 0.0,
+     "k6": 0.0,
+     "p1": 0.0002466687001287937,
+     "p2": 3.2653999824105995e-06,
+     "width": 640
+    },
+    "kinematics_urdf": "../geniesim_benchmark/src/geniesim_benchmark/app/robot_cfg/G2_crsB_90D/G2_crsB_90D.urdf",
+    "mount_frame": "head_link3"
+   }
+  },
+  "send_raw_depth_image": true,
+  "use_depth": true,
+  "use_grasp_geometry": true,
+  "use_gripper_center": true,
+  "use_height_prior": false
+ },
+ "ranked_motion_candidate_count": 5,
+ "ranked_motion_candidates": false,
+ "robot": {
+  "body_joints": [
+   "idx01_body_joint1",
+   "idx02_body_joint2",
+   "idx03_body_joint3",
+   "idx04_body_joint4",
+   "idx05_body_joint5"
+  ],
+  "body_limits": [
+   [
+    -1.06,
+    0.0
+   ],
+   [
+    0.0,
+    2.65
+   ],
+   [
+    -1.91,
+    1.57
+   ],
+   [
+    -0.43,
+    0.43
+   ],
+   [
+    -3.05,
+    3.05
+   ]
+  ],
+  "body_speed_limits": [
+   1.0,
+   1.0,
+   1.0,
+   1.0,
+   1000.0
+  ],
+  "dt_s": 0.03333333333333333,
+  "enforce_speed_limits": false,
+  "gripper_bounds": [
+   [
+    -0.91,
+    0.0
+   ],
+   [
+    -0.91,
+    0.0
+   ]
+  ],
+  "left_joints": [
+   "idx21_arm_l_joint1",
+   "idx22_arm_l_joint2",
+   "idx23_arm_l_joint3",
+   "idx24_arm_l_joint4",
+   "idx25_arm_l_joint5",
+   "idx26_arm_l_joint6",
+   "idx27_arm_l_joint7"
+  ],
+  "max_chunk_steps": 256,
+  "right_joints": [
+   "idx61_arm_r_joint1",
+   "idx62_arm_r_joint2",
+   "idx63_arm_r_joint3",
+   "idx64_arm_r_joint4",
+   "idx65_arm_r_joint5",
+   "idx66_arm_r_joint6",
+   "idx67_arm_r_joint7"
+  ],
+  "robot_type": "g2a_sim",
+  "supports_eef": true
+ },
+ "server": {
+  "host": "127.0.0.1",
+  "port": 18999
+ },
+ "simulator_codec": {
+  "left_link": "arm_l_end_link",
+  "path": "../geniesim_benchmark/src/geniesim_benchmark/app/robot_cfg/G2_crsB_90D/G2_crsB_90D.urdf",
+  "right_link": "arm_r_end_link",
+  "type": "corobot_ik_frame"
+ },
+ "version": 1
+}
