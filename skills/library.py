@@ -90,6 +90,7 @@ class SkillConfig:
     plan_seeds: int = 60
     via_above_m: float = 0.08          # 预抓取点上方再加的进入点
     contact_tol_m: float = 0.07        # 最后贴上物体 / 把手那一步允许差多少（接触是正常的）
+    door_elbow_min_y: float = 0.08     # 左手开门时肘部离躯干中线的下限（17 cm 时 5 个布局都解不出）
     joint_row_s: float = 0.10          # 关节插值点（每点每关节 ≤ 0.06 rad）之间的时间
     cart_row_s: float = 0.35           # 直线反解点（2 cm / 6°）之间的时间
     lift_row_s: float = 0.5            # 拿着东西抬起时更慢（12-01 K02 L0/L1 抬起时橘子滑脱）
@@ -336,10 +337,12 @@ def plan_grasp(ctx, obs, R):
     return best
 
 
-def plan_reach(ctx, obs, arm, G, rots, back_pts, lift_to_z, what):
+def plan_reach(ctx, obs, arm, G, rots, back_pts, lift_to_z, what, elbow_min_y=None):
     """通用版（开门抓把手用）：目标 G、几个候选姿态，沿 back_pts 反解；返回 (rot, 进入关节点列, 反解点列)。"""
     from .planner import PlanError
     pl = ctx.planner(obs, arm)
+    if elbow_min_y is not None:
+        pl.elbow_min_y = elbow_min_y
     home = ctx.q14(obs)
     cur_tcp, cur_rot = tcp_now(ctx, obs, arm)
     s = pl.sl(arm)
@@ -448,7 +451,8 @@ def skill_place(ctx, R: dict):
     obs = yield from line_moves(ctx, obs, arm, pts, rot, "move above the place point")
     check_arrival(ctx, obs, arm, above, rot, "move above the place point", tol_m=cfg.track_tol_m * 1.5)
     obs = yield from line_moves(ctx, obs, arm, [rel], rot, "lower")
-    check_arrival(ctx, obs, arm, rel, rot, "lower")
+    # 东西碰到台面停在差几厘米处是正常的（12-01 K02 L0：橘子落到桌面，差 4 cm）；差得更多才算被挡、不松手
+    check_arrival(ctx, obs, arm, rel, rot, "lower", tol_m=cfg.contact_tol_m, tol_deg=cfg.track_tol_deg)
     obs = yield set_grip(ctx, obs, arm, cfg.gripper_open)
     obs = yield from line_moves(ctx, obs, arm, [rel + UP * cfg.place_clear_m], rot, "withdraw")
     return {}
@@ -610,7 +614,8 @@ def skill_open_articulated(ctx, R: dict):
         # 照参考解：多初值逆解 + 肘部 / 限位约束，把手 → 贴近点 → 预抓取点整条反解，再从当前姿态进入（途中不下探）。
         # 左手开门时肘部离躯干常不到 17 cm（这条约束是右臂抓橘子时定的），解不出就退回逐段末端直线移动
         try:
-            planned = plan_reach(ctx, obs, arm, G0, [rot0, flip180(rot0)], [near, pre], pre[2], "pre-grasp the handle")
+            planned = plan_reach(ctx, obs, arm, G0, [rot0, flip180(rot0)], [near, pre], pre[2], "pre-grasp the handle",
+                                 elbow_min_y=cfg.door_elbow_min_y)
         except SkillFailure:
             planned = None
     if planned is not None:
