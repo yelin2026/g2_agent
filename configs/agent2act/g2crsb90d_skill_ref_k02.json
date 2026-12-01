@@ -67,19 +67,17 @@
   "decisions": [
    {
     "mode": "motion",
-    "instruction": "go to the grasp stance",
-    "reason": "skill reference script (ground-truth arguments)",
+    "instruction": "wait for the first ground-truth sample",
+    "reason": "skill reference script: the hook writes the truth file only once physics runs",
     "motion": {
      "frame": "base_link",
      "waypoints": [
       {
-       "navigate_to": {
-        "gt": true
-       }
+       "duration_s": 1.0
       }
      ]
     },
-    "success_condition": "skill finished",
+    "success_condition": "time passed",
     "status": "continue"
    },
    {

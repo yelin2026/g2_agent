@@ -248,3 +248,49 @@ def pack_depth(mm: np.ndarray) -> bytes:
 def wrap(a: float) -> float:
     return (a + math.pi) % (2 * math.pi) - math.pi
 
+
+def vertical_surface_normal(cam, depth: DepthImage, u: float, v: float, half_rows: int = 12, half_cols: int = 90,
+                            exclude_px: int = 6, gate_m: float = 0.08, inlier_m: float = 0.005):
+    """竖直面（左右开的门）的水平法向：取把手所在高度上下一条像素带，反投影后在俯视（xy）里 RANSAC 拟合一条直线，
+    法向 = 直线的垂线、朝相机。比整块平面拟合稳：台面、炉腔底板这类水平面不会被拟合成“门面”
+    （12-01 K01 L2 平面拟合落到台面上，法向朝外）。返回 (单位法向（z = 0）, 直线上一点) 或 None。u, v 是深度图像素。"""
+    zc = depth.sample(u, v, radius=2)
+    if zc is None:
+        return None
+    pts = []
+    for dv in range(-half_rows, half_rows + 1, 3):
+        for du in range(-half_cols, half_cols + 1, 3):
+            if abs(du) < exclude_px:
+                continue
+            z = depth.sample(u + du, v + dv, radius=0)
+            if z is None or abs(z - zc) > gate_m:
+                continue
+            pts.append(cam.backproject(u + du, v + dv, z))
+    if len(pts) < 10:
+        return None
+    pts = np.array(pts)
+    xy = pts[:, :2]
+    rng = np.random.default_rng(0)
+    best = None
+    for _ in range(200):
+        i, j = rng.choice(len(xy), 2, replace=False)
+        d = xy[j] - xy[i]
+        if np.linalg.norm(d) < 0.03:
+            continue
+        nrm = np.array([-d[1], d[0]]) / np.linalg.norm(d)
+        inl = np.abs((xy - xy[i]) @ nrm) < inlier_m
+        if best is None or inl.sum() > best.sum():
+            best = inl
+    if best is None or best.sum() < 8:
+        return None
+    q = xy[best]
+    c = q.mean(axis=0)
+    _, _, vt = np.linalg.svd(q - c)
+    n2 = vt[-1]
+    n = np.array([n2[0], n2[1], 0.0])
+    n /= np.linalg.norm(n)
+    cen = np.array([c[0], c[1], float(pts[best][:, 2].mean())])
+    if n @ (cam.T[:3, 3] - cen) < 0:
+        n = -n
+    return n, cen
+

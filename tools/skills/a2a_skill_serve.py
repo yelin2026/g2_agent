@@ -87,6 +87,21 @@ def _load_nav():
     return mod
 
 
+_FK = []
+
+
+def _urdf_fk():
+    """肘部约束用的 URDF FK（navigation/arm_fk.py，和 Agent2Act 用同一份 G2_crsB_90D.urdf）。"""
+    if not _FK:
+        try:
+            from navigation.arm_fk import UrdfFK, find_urdf
+            u = find_urdf()
+            _FK.append(UrdfFK(u) if u else None)
+        except Exception:
+            _FK.append(None)
+    return _FK[0]
+
+
 class SkillState:
     def __init__(self, cfg, calib, nav, gt):
         self.cfg, self.calib, self.nav, self.gt = cfg, calib, nav, gt
@@ -260,6 +275,74 @@ class A2ACtx:
     def eef(self, obs, arm):
         return obs.eef(arm, "base_link")
 
+    # ---- 规划（skills/planner.py，照参考解 orange_ik.py）
+    def q14(self, obs):
+        from agent2act.domain.models import ContractError
+        try:
+            return list(self.base_exec.executor._bounded_start(obs)[0])
+        except (ContractError, AttributeError):
+            return list(obs.joints[:2 * len(self.spec.left_joints)])
+
+    def planner(self, obs, arm):
+        from agent2act.domain.actions import body_start
+        from skills.planner import ArmPlanner
+        ex = self.base_exec.executor
+        body = body_start(obs, self.spec)
+        fk = _urdf_fk()
+
+        def ik(pose, q, side):
+            return ex.ik.solve(pose, list(q), body, side)
+
+        def elbow(q, side):
+            if fk is None:
+                return None
+            return float(fk.arm_points(list(q), body)[side][2][1])      # arm_*_link4（列表从 link2 起）
+
+        def tcp_z(q, side):
+            if fk is None:
+                return None
+            return float(fk.arm_points(list(q), body)[side][-1][2])     # 最后一个点 = gripper_*_center_link
+
+        c = self.cfg
+        return ArmPlanner(ik, elbow, ex.spec.joint_limits[:2 * len(self.spec.left_joints)], c.tcp_offset, tcp_z=tcp_z,
+                          n_arm=len(self.spec.left_joints), elbow_min_y=c.elbow_min_y,
+                          joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
+
+    def rows_chunks(self, obs, arm, rows, seconds_per_row, grip=None):
+        """关节点列 → 动作块（从当前关节指令出发，点间线性插值；夹爪可在第一块里渐变到 grip）。"""
+        n = len(self.spec.left_joints)
+        sl = slice(0, n) if arm == "left" else slice(n, 2 * n)
+        per = max(1, math.ceil(seconds_per_row / self.spec.dt_s))
+        q_prev = self.q14(obs)
+        seq = []
+        for r in rows:
+            for k in range(1, per + 1):
+                seq.append([a + (b - a) * k / per for a, b in zip(q_prev[sl], list(r)[sl])])
+            q_prev = list(r)
+        cap = int(self.spec.max_chunk_steps * 0.9)
+        out = []
+        for i in range(0, len(seq), cap):
+            part = seq[i:i + cap]
+            ch = self._hold(obs, len(part))
+            for k, q in enumerate(part):
+                if arm == "left":
+                    ch.left_arm[k] = list(q)
+                else:
+                    ch.right_arm[k] = list(q)
+            if grip is not None and i == 0:
+                gi = 0 if arm == "left" else 1
+                g0 = ch.grippers[0][gi]
+                ramp = max(1, min(len(part), math.ceil(0.5 / self.spec.dt_s)))
+                for k in range(len(part)):
+                    ch.grippers[k][gi] = g0 + (grip - g0) * min(1.0, (k + 1) / ramp)
+            elif grip is not None:
+                gi = 0 if arm == "left" else 1
+                for k in range(len(part)):
+                    ch.grippers[k][gi] = grip
+            ch.metadata.update(compiler="skill:planned_joints")
+            out.append(ch)
+        return out
+
     def debug_pose(self, obs, arm, what, commanded, err_m, err_deg):
         ex = self.base_exec.executor
         fk = None
@@ -344,6 +427,24 @@ def _patch():
     nav = _load_nav() if os.environ.get("SKILL_NAV", "1") != "0" else None
     if nav is not None:
         nav._patch()
+        # 导航加速时（NAV_FAST_FILE）导航期间仿真不渲染；结束导航的那一帧观测还是导航前的旧图，导航补丁拿它直接调规划器，
+        # 模型 / 技能看到的是旧图（12-01 K01：把手真值点投到图中央，深度读出 2.04 m 的地面）。导航结束后多发一块 2 步原地保持，
+        # 让下一次决策拿到重新渲染的观测（不改 tools/nav/a2a_nav_serve.py）
+        orig_next = nav.NavJob.next_chunk
+
+        def nav_next(self, obs, spec):
+            if getattr(self, "_refresh_sent", False):
+                return None
+            ch = orig_next(self, obs, spec)
+            if ch is None and self.done and self.started:
+                self._refresh_sent = True
+                from agent2act.domain.actions import hold_chunk
+                h = hold_chunk(obs, spec, steps=2)
+                h.metadata.update(compiler="navigate_to", nav_phase="refresh_observation")
+                return h
+            return ch
+
+        nav.NavJob.next_chunk = nav_next
     calib = None
     rc = (a2a_cfg.get("planner") or {}).get("rgb_camera_calibration")
     if not rc:          # 脚本规划器（参考解）的配置里没有相机标定：从同机型的模型配置里取

@@ -67,6 +67,21 @@
   "decisions": [
    {
     "mode": "motion",
+    "instruction": "wait for the first ground-truth sample",
+    "reason": "skill reference script: the hook writes the truth file only once physics runs",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "duration_s": 1.0
+      }
+     ]
+    },
+    "success_condition": "time passed",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
     "instruction": "go to the microwave operating stance",
     "reason": "skill reference script (ground-truth arguments)",
     "motion": {

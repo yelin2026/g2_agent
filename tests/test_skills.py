@@ -328,7 +328,7 @@ def test_door_geometry_from_depth():
     u, v, _ = w.cam.project(w.door["handle0"])
     pt = L.resolve_point(ctx, w.obs(), {"camera": "head", "pixel": [u, v]})
     geo = L.door_geometry(ctx, w.obs(), pt, "left")
-    assert geo["normal_source"] == "depth_plane_fit"
+    assert geo["normal_source"] == "depth_vertical_fit"
     assert np.allclose(geo["n"], [-1, 0, 0], atol=0.02)
     assert np.allclose(geo["d"], [0, 1, 0], atol=0.02)                  # 铰链在左（+y）
     assert geo["radius_source"] == "depth_edge"
@@ -413,3 +413,139 @@ def test_public_strips_arrays_and_private():
     import json
     json.dumps(pub)
     assert "_cam" not in json.dumps(pub)
+
+
+# ================================================================= 规划器（照参考解 orange_ik.py）
+from skills.planner import ArmPlanner, PlanError  # noqa: E402
+
+LIM = [(-3.0, 3.0)] * 14
+
+
+def fake_ik(pose, q, side):
+    """假逆解：关节 0–2 = 末端位置，关节 3 保留初值的符号（决定肘部朝内 / 朝外，模拟多分支），够不着的地方不收敛。"""
+    p = np.asarray(pose[:3])
+    if np.linalg.norm(p - [0, 0, 1.0]) > 0.9:
+        raise RuntimeError("no IK")
+    s = slice(0, 7) if side == "left" else slice(7, 14)
+    out = list(q)
+    arm = list(q[s])
+    arm[0:3] = list(p)
+    arm[3] = 1.0 if arm[3] >= 0 else -1.0
+    out[s] = arm
+    return out
+
+
+def fake_elbow(q, side):
+    s = slice(0, 7) if side == "left" else slice(7, 14)
+    out = 0.25 if q[s][3] > 0 else 0.05           # 关节 3 为正 = 肘部朝外
+    return out if side == "left" else -out
+
+
+def test_planner_branches_reject_elbow_in_and_reach_target():
+    pl = ArmPlanner(fake_ik, fake_elbow, LIM, {"left": [0, 0, 0.137], "right": [0, 0, 0.137]})
+    rot = Gm.gripper_frame([0, 0, -1], [0, 1, 0])
+    G = np.array([0.5, -0.1, 0.9])
+    home = [0.0] * 14
+    home[7 + 3] = -1.0                             # 当前右肘朝内：从当前姿态直接解会落到坏分支
+    with pytest.raises(PlanError):
+        pl.solve(G, rot, home, "right")
+    paths = pl.branches(G, rot, [G + [0, 0, 0.12]], home, "right", n=30)
+    assert paths, "要能用随机初值找到肘部朝外的分支"
+    p = paths[0]
+    assert all(fake_elbow(q, "right") <= -0.17 for q in p)
+    # 第一个点是预抓取（末端在 G 上方 12 cm），最后一个是抓取点
+    assert p[0][7 + 2] == pytest.approx(0.9 + 0.12 + 0.137, abs=1e-9) and p[-1][7 + 2] == pytest.approx(0.9 + 0.137, abs=1e-9)
+    with pytest.raises(PlanError):
+        pl.interp(home, p[0], "right")             # 关节插值途中经过肘部朝内的区域 → 拒绝（这里起点就在坏分支）
+
+
+class PlannedCtx(FakeCtx):
+    """带规划器的假 ctx：关节 0–2 = 末端位置（同 fake_ik），按关节点列执行。"""
+
+    def __init__(self, w):
+        super().__init__(w)
+        self.q = [0.0] * 14
+        for side, s in (("left", slice(0, 7)), ("right", slice(7, 14))):
+            pe = Gm.end_pose_for_tcp(w.tcp[side], w.rot[side], self.cfg.tcp_offset[side])
+            self.q[s.start:s.start + 3] = pe[:3]
+            self.q[s.start + 3] = 1.0
+
+    def planner(self, obs, arm):
+        return ArmPlanner(fake_ik, fake_elbow, LIM, self.cfg.tcp_offset)
+
+    def q14(self, obs):
+        return list(self.q)
+
+    def rows_chunks(self, obs, arm, rows, sec, grip=None):
+        return [{"kind": "rows", "arm": arm, "rows": rows, "grip": grip}]
+
+
+def execute_planned(w, ctx, ch):
+    if ch["kind"] != "rows":
+        return execute(w, ch)
+    arm = ch["arm"]
+    s = slice(0, 7) if arm == "left" else slice(7, 14)
+    last = ch["rows"][-1]
+    ctx.q = list(last)
+    # 关节 0–2 = 末端位置；姿态由技能定（规划的姿态写在 rows 之外），这里用技能最后一次的目标姿态近似：不变
+    end = np.asarray(last[s][0:3])
+    w.tcp[arm] = end + w.rot[arm] @ np.asarray(ctx.cfg.tcp_offset[arm])
+    if ch["grip"] is not None:
+        w.grip_cmd[L.ARMS.index(arm)] = ch["grip"]
+    if w.held[arm]:
+        w.objects[w.held[arm]] = w.tcp[arm].copy()
+
+
+def test_planned_grasp_uses_joint_trajectory():
+    w = World()
+    w.objects["orange"] = np.array([0.55, -0.1, 0.9])
+    ctx = PlannedCtx(w)
+    R = L.resolve(ctx, w.obs(), "grasp", {"arm": "right", "point": {"base": [0.55, -0.1, 0.9]}, "approach": "top"})
+    w.rot["right"] = R["rot"]                      # 假仿真不算姿态：直接设成抓取姿态
+    job = L.SkillJob("grasp", ctx, R, {})
+    kinds = []
+    while True:
+        ch = job.next_chunk(w.obs())
+        if ch is None:
+            break
+        kinds.append(ch["kind"])
+        execute_planned(w, ctx, ch)
+    assert job.result["result"] == "executed", job.result
+    assert kinds[:2] == ["rows", "rows"] and "grip" in kinds
+    assert w.held["right"] == "orange"
+
+
+def test_interp_rejects_hand_dipping_and_entry_lifts_first():
+    # 假 FK：夹爪高度 = 关节 2 减去关节 4 的“下探”量（关节 4 在 0.5 附近时手最低）
+    def tcp_z(q, side):
+        s = slice(7, 14)
+        return q[s][2] - 0.3 * math.exp(-((q[s][4] - 0.5) ** 2) / 0.02)
+    pl = ArmPlanner(fake_ik, fake_elbow, LIM, {"left": [0, 0, 0.137], "right": [0, 0, 0.137]}, tcp_z=tcp_z)
+    a = [0.0] * 14
+    b = [0.0] * 14
+    a[7:14] = [0.4, -0.2, 1.0, 1.0, 0.0, 0, 0]
+    b[7:14] = [0.5, -0.1, 1.0, 1.0, 1.0, 0, 0]
+    with pytest.raises(PlanError):
+        pl.interp(a, b, "right")                    # 关节 4 从 0 到 1 经过 0.5：手下探 30 cm
+    b[7 + 4] = 0.2
+    assert pl.interp(a, b, "right")                 # 不经过下探区：可以
+
+
+def test_vertical_fit_ignores_glass_and_angled_door():
+    """斜着的门（法向偏 25°），门中间是“玻璃”（深度透到后面 20 cm）：俯视直线拟合仍给出正确法向。"""
+    cam = head_camera()
+    yaw = math.radians(25)
+    n_true = np.array([-math.cos(yaw), -math.sin(yaw), 0.0])
+    P0 = np.array([0.8, -0.1, 1.05])
+    uu, vv = np.meshgrid(np.arange(cam.width), np.arange(cam.height))
+    dirs = np.stack([(uu - cam.cx) / cam.fx, (vv - cam.cy) / cam.fy, np.ones_like(uu, float)], -1)
+    db = dirs @ cam.T[:3, :3].T
+    o = cam.T[:3, 3]
+    t = ((P0 - o) @ n_true) / (db @ n_true)
+    p = o + t[..., None] * db
+    glass = (np.abs(p[..., 2] - 1.05) < 0.08) & (((p - P0) @ np.array([-n_true[1], n_true[0], 0])) > 0.05)
+    t = np.where(glass, t + 0.2, t)
+    depth = Gm.DepthImage(cam.width, cam.height, (t * 1000).astype(np.float64))
+    u, v, _ = cam.project(P0)
+    n, _ = Gm.vertical_surface_normal(cam, depth, u, v)
+    assert float(n @ n_true) > math.cos(math.radians(3))
