@@ -5,7 +5,7 @@ from __future__ import annotations
 from .geometry import attached_size
 
 ATOM_LIST = ["navigate_to", "look_at", "reach", "approach", "close_gripper", "open_gripper", "move_hand", "rotate_wrist",
-             "pull_arc", "shake", "move_both_hands", "retract", "push_base"]
+             "pull_arc", "insert", "shake", "move_both_hands", "both_arms", "retract", "push_base"]
 
 
 def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
@@ -52,7 +52,10 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "few). If the exact target cannot be reached, the skill only tries rotations about the approach direction "
         "(every 15 deg from above when finger_yaw_deg is omitted, otherwise within ±30 deg) and positions within 2 cm "
         "of the point; a point further off the intended part is not corrected. Failures: ik_unreachable (no arm "
-        "configuration reaches the target and then does the following moves), blocked, no_depth.",
+        "configuration reaches the target and then does the following moves), blocked, no_depth. While the arm holds "
+        "something and you give neither approach, fingers nor finger_yaw_deg, reach keeps the gripper's current "
+        "orientation (the object is not tilted), comes down vertically onto the point and only turns about the vertical "
+        "axis (within ±90 deg) if needed; arm defaults to the arm that holds something.",
         "  approach: {\"arm\", \"distance_m\"}  move straight along the gripper's approach direction; default = up to "
         "the reach target. Touching things at the end is normal. Failure: blocked (stopped well before the target).",
         "  close_gripper: {\"arm\"}  close and hold. Failure: closed_empty (nothing between the fingers).",
@@ -71,8 +74,17 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "and from how the handle actually moves, and stops at about target_deg without releasing. A drawer is pulled "
         "with move_hand retreat instead. Failures: blocked, slipped, no_progress, ik_unreachable. It does "
         "not report the door angle: check it in the images.",
+        "  insert: {\"arm\", \"point\": <point at the opening: hole, slot, cup mouth>, \"direction\": <direction> (down), "
+        "\"pre_m\": 0.05, \"depth_m\": 0.03}  with an object held, line it up pre_m before the point along direction "
+        "keeping the current gripper orientation (turn the object first with rotate_wrist if it must be aligned), then "
+        "push it slowly straight in to depth_m past the point; it does not release. Failures: not_holding, blocked "
+        "(stopped short; inserted_m says how far it got past the point), slipped, ik_unreachable.",
         "  shake: {\"arm\", \"angle_deg\": 20, \"times\": 4, \"axis\": \"left\"}  rock a held object back and forth.",
         "  move_both_hands: {\"direction\", \"distance_m\"}  with one object held by both grippers, move both together.",
+        "  both_arms: {\"left\": {\"<skill>\": {arguments}}, \"right\": {\"<skill>\": {arguments}}}  run one skill on each "
+        "arm at the same time (reach, approach, move_hand, rotate_wrist, close_gripper, open_gripper, insert), e.g. both "
+        "hands reaching the two handles of a pot, then approach, then close. Each arm is planned on its own (the arms "
+        "are not checked against each other); if either side fails the step fails and the message says which arm.",
         "  retract: {\"arm\": \"left\" | \"right\" | \"both\"}  bring the arm(s) back close to the body; an arm holding "
         "something carries it in front of the body (do this before navigate_to).",
         "  push_base: {\"goal\": <navigate_to goal>}  with a cart handle grasped, drive base and cart together to the "

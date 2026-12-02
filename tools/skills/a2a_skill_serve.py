@@ -355,6 +355,26 @@ class A2ACtx:
                           n_arm=len(self.spec.left_joints), elbow_min_y=c.elbow_min_y,
                           joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
 
+    def merge_arm_chunks(self, left_ch, right_ch):
+        """both_arms：左手那一块取左臂和左夹爪、右手那一块取右臂和右夹爪，按步合成一块；短的那块保持最后一点。
+        两块都是关节指令（JOINT_ABS）才能合；腰 / 底盘取左手那块的（原子操作不动腰，底盘由守底盘统一给）。"""
+        from agent2act.domain.models import ActionChunk
+        if left_ch.kind != right_ch.kind or left_ch.frame != right_ch.frame:
+            raise L.SkillFailure("ik_unreachable", f"both_arms: cannot merge {left_ch.kind} and {right_ch.kind} motions")
+        n = max(left_ch.steps, right_ch.steps)
+
+        def pad(rows):
+            rows = [list(r) for r in rows]
+            return rows + [list(rows[-1])] * (n - len(rows)) if rows else rows
+
+        la, lg = pad(left_ch.left_arm), pad(left_ch.grippers)
+        ra, rg = pad(right_ch.right_arm), pad(right_ch.grippers)
+        body = pad(left_ch.body) if left_ch.body else pad(right_ch.body)
+        grips = [[lg[k][0], rg[k][1]] for k in range(n)]
+        meta = dict(left_ch.metadata)
+        meta.update(compiler="skill:both_arms")
+        return ActionChunk(left_ch.kind, left_ch.frame, left_ch.dt_s, la, ra, grips, meta, body, [])
+
     def rows_chunks(self, obs, arm, rows, seconds_per_row, grip=None):
         """关节点列 → 动作块（从当前关节指令出发，点间线性插值；夹爪可在第一块里渐变到 grip）。"""
         n = len(self.spec.left_joints)

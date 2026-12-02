@@ -32,7 +32,8 @@ from .library import (ARMS, SkillFailure, is_holding, _approach_vec, _arm, _clea
                       grip_value, line_moves, public, resolve_point, rows_chunks, set_grip, tcp_now)
 
 ATOMS = ("look_at", "reach", "approach", "close_gripper", "open_gripper", "move_hand", "rotate_wrist", "pull_arc", "shake",
-         "move_both_hands", "retract", "push_base")
+         "move_both_hands", "retract", "push_base", "insert", "both_arms")
+BOTH_ARMS_ATOMS = ("reach", "approach", "move_hand", "rotate_wrist", "close_gripper", "open_gripper", "insert")
 FOLLOWERS = ("approach", "move_hand", "rotate_wrist")        # 可以和前面的 reach 联合规划
 GRIP = ("close_gripper", "open_gripper")
 
@@ -49,6 +50,8 @@ ALLOWED_ARGS = {
     "move_both_hands": {"direction", "distance_m"},
     "retract": {"arm"},
     "push_base": {"goal"},
+    "insert": {"arm", "point", "direction", "pre_m", "depth_m"},
+    "both_arms": {"left", "right"},
 }
 DIRECTIONS = {"up": UP, "down": -UP, "forward": np.array([1.0, 0, 0]), "back": np.array([-1.0, 0, 0]),
               "left": np.array([0, 1.0, 0]), "right": np.array([0, -1.0, 0])}
@@ -167,8 +170,8 @@ def _seq_arm(seq, ctx, obs, given):
     """没给 arm 时：这串里上一个用到的手 → 上次用的手 → 正拿着东西的手。"""
     if given is not None:
         return _arm(given)
-    for it in reversed(seq):
-        a = it["R"].get("arm")
+    for _, r in reversed(_flat(seq)):
+        a = r.get("arm")
         if a in ARMS:
             return a
     a = _memory(ctx).get("last_arm")
@@ -180,13 +183,32 @@ def _seq_arm(seq, ctx, obs, given):
     raise SkillFailure("invalid_args", "arm is required (\"left\" or \"right\")")
 
 
+def _flat(seq):
+    """这一串前面的原子操作，both_arms 里的子操作也展开：[(名字, 解析结果)]。"""
+    out = []
+    for it in seq:
+        if it["name"] == "both_arms":
+            out += [(nm, r) for nm, r in it["R"]["sub"].values()]
+        else:
+            out.append((it["name"], it["R"]))
+    return out
+
+
+def _rot_now(ctx, obs, arm, seq):
+    """决策时这只手的夹爪姿态（这一串前面有 rotate_wrist 的话叠上去）。"""
+    _, rot = tcp_now(ctx, obs, arm)
+    for nm, r in _flat(seq):
+        if nm == "rotate_wrist" and r["arm"] == arm:
+            rot = axis_angle(_axis_vec(r["axis"], rot), r["angle"]) @ rot
+    return rot
+
+
 def _seq_holding(seq, ctx, obs, arm) -> bool:
     h = holding(ctx, obs, arm)
-    for it in seq:
-        R = it["R"]
-        if it["name"] == "close_gripper" and R["arm"] == arm:
+    for nm, R in _flat(seq):
+        if nm == "close_gripper" and R["arm"] == arm:
             h = True
-        elif it["name"] == "open_gripper" and R["arm"] in (arm, "both"):
+        elif nm == "open_gripper" and R["arm"] in (arm, "both"):
             h = False
     return h
 
@@ -205,7 +227,9 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
     if name == "reach":
         pt = resolve_point(ctx, obs, args.get("point"), "point")
         P = pt["p"]
-        arm = _arm(args.get("arm"), "left" if P[1] > 0 else "right")
+        # 没给 arm：正拿着东西的那只手（放东西）；都空着就按目标在哪一侧
+        held = [a for a in ARMS if _seq_holding(seq, ctx, obs, a)]
+        arm = _arm(args.get("arm"), held[0] if len(held) == 1 else ("left" if P[1] > 0 else "right"))
         ap = args.get("approach", "top")
         surf = None
         if ap == "normal":
@@ -223,26 +247,38 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
         fingers = args.get("fingers", "horizontal")
         if fingers not in ("horizontal", "vertical"):
             raise SkillFailure("invalid_args", "fingers must be horizontal or vertical")
-        rot = grasp_rotation(z, P, _num(args.get("finger_yaw_deg", 0.0), "finger_yaw_deg"), fingers)
+        holding_now = _seq_holding(seq, ctx, obs, arm)
+        # 拿着东西、模型没指定接近方向和两指朝向：夹爪姿态沿用当前的（东西不被转歪，同 genie 放置时只调绕竖直轴的转角），
+        # 竖直往下放；候选只绕竖直轴转（_reach_rotations）
+        keep = holding_now and not ({"approach", "finger_yaw_deg", "fingers"} & set(args))
+        if keep:
+            z = -UP.copy()
+            rot = np.asarray(_rot_now(ctx, obs, arm, seq), float)
+        else:
+            rot = grasp_rotation(z, P, _num(args.get("finger_yaw_deg", 0.0), "finger_yaw_deg"), fingers)
         standoff = _range(_num(args.get("standoff_m", cfg.pregrasp_m), "standoff_m"), 0.02, 0.40, "standoff_m")
         ins = _range(_num(args.get("insert_m", cfg.grasp_insert_m), "insert_m"), -0.30, 0.08, "insert_m")
         contact = P + z * ins
         return {"arm": arm, "p": P, "z": z, "rot": rot, "contact": contact, "pre": contact - z * standoff,
                 "standoff": standoff, "insert": ins, "yaw_given": "finger_yaw_deg" in args, "surface": surf,
-                "holding": _seq_holding(seq, ctx, obs, arm), "approach_name": ap if isinstance(ap, str) else "vector",
-                "_point": pt}
+                "holding": holding_now, "keep_orientation": keep,
+                "approach_name": "keep_orientation" if keep else (ap if isinstance(ap, str) else "vector"), "_point": pt}
     if name == "approach":
         arm = _seq_arm(seq, ctx, obs, args.get("arm"))
         if "distance_m" in args:
             d = _range(_num(args["distance_m"], "distance_m"), 0.0, 0.40, "distance_m")
         else:
-            prev = next((it["R"] for it in reversed(seq) if it["name"] == "reach" and it["R"]["arm"] == arm), None)
+            prev = next((r for nm, r in reversed(_flat(seq)) if nm == "reach" and r["arm"] == arm), None)
             mem = _mem_arm(ctx, arm) if prev is None else None
             src = prev or mem
             if src is None:
                 raise SkillFailure("invalid_args", "approach needs distance_m (no reach with this arm before it)")
             d = float(src["standoff"])
-        return {"arm": arm, "distance": d}
+        # 沿前面 reach 的接近方向走（保持姿态放置时接近方向和夹爪轴不一样）；没有 reach 就沿夹爪当时的接近轴
+        prev = next((r for nm, r in reversed(_flat(seq)) if nm == "reach" and r["arm"] == arm), None)
+        src = prev if prev is not None else _mem_arm(ctx, arm)
+        dvec = None if src is None else np.asarray(src["z"], float)
+        return {"arm": arm, "distance": d, "dir": dvec}
     if name in GRIP:
         a = args.get("arm")
         if name == "open_gripper" and a == "both":
@@ -287,6 +323,51 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
             raise SkillFailure("out_of_range", f"look_at: waist yaw {math.degrees(yaw):.0f} deg is outside the joint range "
                                f"[{math.degrees(lo):.0f}, {math.degrees(hi):.0f}] deg")
         return {"waist_yaw": yaw}
+    if name == "insert":
+        # 拿着东西插进去：point = 插入口（孔 / 槽 / 杯口）上要对准的点，direction = 插入方向（缺省竖直向下）；
+        # 夹爪姿态保持当前（对准要靠模型先摆好），先到 point 外 pre_m 处对准，再沿 direction 慢速插 depth_m（越过 point 的深度）
+        pt = resolve_point(ctx, obs, args.get("point"), "point")
+        P = pt["p"]
+        arm = _seq_arm(seq, ctx, obs, args.get("arm"))
+        if not _seq_holding(seq, ctx, obs, arm):
+            raise SkillFailure("not_holding", f"insert needs an object held in the {arm} gripper")
+        dr = _dir_spec(args.get("direction", "down"), "direction")
+        if dr in ("advance", "retreat"):
+            axis = None
+        else:
+            axis = _dir_vec(dr, None)
+        rot = np.asarray(_rot_now(ctx, obs, arm, seq), float)
+        if axis is None:
+            axis = rot[:, 2] if dr == "advance" else -rot[:, 2]
+        axis = unit(axis)
+        pre = _range(_num(args.get("pre_m", cfg.insert_pre_m), "pre_m"), 0.01, 0.20, "pre_m")
+        depth = _range(_num(args.get("depth_m", cfg.insert_depth_m), "depth_m"), 0.0, 0.20, "depth_m")
+        return {"arm": arm, "p": P, "z": axis, "rot": rot, "contact": P + axis * depth, "pre": P - axis * pre,
+                "standoff": pre + depth, "insert": depth, "yaw_given": True, "no_rotation": True, "surface": None,
+                "holding": True, "keep_orientation": False, "approach_name": "insert", "_point": pt}
+    if name == "both_arms":
+        sub = {}
+        for side in ARMS:
+            spec = args.get(side)
+            if spec is None:
+                continue
+            if not isinstance(spec, dict) or len(spec) != 1:
+                raise SkillFailure("invalid_args", f"both_arms.{side} must be one skill {{\"<skill>\": {{arguments}}}}")
+            (nm, a), = spec.items()
+            if nm not in BOTH_ARMS_ATOMS:
+                raise SkillFailure("invalid_args", f"both_arms.{side}: {nm} is not allowed here; allowed: "
+                                                   f"{', '.join(BOTH_ARMS_ATOMS)}")
+            a = dict(a or {})
+            if a.get("arm") not in (None, side):
+                raise SkillFailure("invalid_args", f"both_arms.{side}.{nm}: arm must be {side} (or omitted)")
+            a["arm"] = side
+            try:
+                sub[side] = (nm, resolve_atom(ctx, obs, nm, a, seq))
+            except SkillFailure as f:
+                raise SkillFailure(f.reason, f"both_arms.{side} ({nm}): {f.message}", **f.details)
+        if not sub:
+            raise SkillFailure("invalid_args", "both_arms needs left and / or right")
+        return {"sub": sub}
     if name == "retract":
         a = args.get("arm", "both")
         if a not in ("left", "right", "both"):
@@ -311,7 +392,8 @@ def _follower_poses(pre, rk, followers):
     p, Rm, out = np.asarray(pre, float).copy(), np.asarray(rk, float).copy(), []
     for kind, R in followers:
         if kind == "approach":
-            p = p + Rm[:, 2] * R["distance"]
+            v = R.get("dir")
+            p = p + (Rm[:, 2] if v is None else np.asarray(v, float)) * R["distance"]
         elif kind == "move_hand":
             p = p + _dir_vec(R["dir"], Rm) * R["distance"]
         elif kind == "rotate_wrist":
@@ -326,6 +408,12 @@ def _reach_rotations(cfg, R, step_deg=None):
     其余（给了朝向、或侧向接近：两指横 / 竖是模型选的）：只在 ±cand_yaw_span_deg 内转，再加 180° 翻转。"""
     rot, z = R["rot"], R["z"]
     step = step_deg or cfg.cand_yaw_step_deg
+    if R.get("no_rotation"):                                      # insert：姿态就是对准用的，不转
+        return [(0.0, rot)]
+    if R.get("keep_orientation"):                                 # 拿着东西放：只绕竖直轴转（东西不歪）
+        span = cfg.carry_yaw_span_deg
+        angs = [0.0] + [sg * k * step for k in range(1, int(span // step) + 1) for sg in (1, -1)]
+        return [(a, axis_angle(UP, math.radians(a)) @ rot) for a in angs]
     if R["z"][2] < -0.7 and not R["yaw_given"]:
         angs = [k * step for k in range(int(round(180.0 / step)))]
         out = [(a, axis_angle(z, math.radians(a)) @ rot) for a in angs]
@@ -515,7 +603,8 @@ def atom_reach(ctx, R, job, obs):
     check_arrival(ctx, obs, arm, pre, rot, "reach", tol_m=cfg.track_tol_m * 1.5)
     R["rot_used"] = rot
     mem = _memory(ctx)
-    mem[arm] = {"contact": np.asarray(pre) + rot[:, 2] * R["standoff"], "z": rot[:, 2].copy(), "standoff": R["standoff"],
+    adir = np.asarray(R["z"], float) if R.get("keep_orientation") else rot[:, 2].copy()
+    mem[arm] = {"contact": np.asarray(pre) + adir * R["standoff"], "z": adir, "standoff": R["standoff"],
                 "surface": R["surface"], "base_pose": _pose(ctx)}
     mem["last_arm"] = arm
     out = dict(info)
@@ -548,7 +637,8 @@ def atom_approach(ctx, R, job, obs):
         for ch in rows_chunks(ctx, obs, arm, rows, cfg.cart_row_s):
             obs = yield ch
     else:
-        target, rot_t = cur + rot[:, 2] * R["distance"], rot
+        v = R.get("dir")
+        target, rot_t = cur + (rot[:, 2] if v is None else np.asarray(v, float)) * R["distance"], rot
         obs = yield from line_moves(ctx, obs, arm, [target], rot, "approach")
     # 最后贴上物体 / 把手时指尖会碰到东西，停在差几厘米处是正常的（12-01 K02、K01）；抓没抓住由合爪判断
     e = check_arrival(ctx, obs, arm, target, rot_t, "approach", tol_m=cfg.contact_tol_m, tol_deg=cfg.track_tol_deg)
@@ -692,6 +782,7 @@ def atom_pull_arc(ctx, R, job, obs):
     v0 = T0 - hinge(r)
     s = 1.0 if (axis_angle(a, 0.05) @ v0 - v0) @ n > 0 else -1.0
     theta_act, best, stall, hist = 0.0, 0.0, 0, []
+    ik_fails, skipped = 0, 0
     for it in range(cfg.door_max_iters):
         H = hinge(r)
         th_cmd = min(target + math.radians(5), theta_act + math.radians(cfg.door_step_deg))
@@ -701,9 +792,16 @@ def atom_pull_arc(ctx, R, job, obs):
         try:
             ch, _ = compile_move(ctx, obs, arm, goal, rot, slow=True, allow_flip=False, what="pull along the arc")
         except SkillFailure as ex:
-            raise SkillFailure("ik_unreachable", f"pull_arc: the {arm} arm cannot follow the arc beyond about "
-                               f"{math.degrees(theta_act):.0f} deg from here", angle_deg=round(math.degrees(theta_act), 1),
-                               detail=ex.message, trace=hist)
+            # 圆弧上个别点解不出就跳过、往后再试（同 genie FollowTrajectory 的 max_consecutive_failures），连续几次才停
+            ik_fails += 1
+            skipped += 1
+            if ik_fails >= cfg.arc_max_consecutive_failures:
+                raise SkillFailure("ik_unreachable", f"pull_arc: the {arm} arm cannot follow the arc beyond about "
+                                   f"{math.degrees(theta_act):.0f} deg from here", angle_deg=round(math.degrees(theta_act), 1),
+                                   detail=ex.message, trace=hist)
+            theta_act = theta_act + math.radians(cfg.door_step_deg)   # 只用来决定下一步往哪拉，下一步按实测重算
+            continue
+        ik_fails = 0
         obs = yield ch
         p, _ = tcp_now(ctx, obs, arm)
         g = grip_value(ctx, obs, arm)
@@ -735,7 +833,7 @@ def atom_pull_arc(ctx, R, job, obs):
         if theta_act >= target - math.radians(3):
             break
     # 不报门的角度（技能不判成功），只报手走了多少步、半径先验来源
-    return {"pull_steps": len(hist), "radius_prior_source": rsrc, "trace": hist}, obs
+    return {"pull_steps": len(hist), "skipped_arc_points": skipped, "radius_prior_source": rsrc, "trace": hist}, obs
 
 
 def atom_retract(ctx, R, job, obs):
@@ -825,10 +923,83 @@ def atom_push_base(ctx, R, job, obs):
     raise SkillFailure("no_progress", "push_base did not reach the goal within its step budget")
 
 
+def atom_insert(ctx, R, job, obs):
+    """插入：到插入口外 pre_m 处对准（保持当前姿态），沿插入方向慢速直线插到 depth_m。插不到位 = blocked（报插进了多深），
+    东西掉了 = slipped；插完不松手。"""
+    cfg, arm = ctx.cfg, R["arm"]
+    if not holding(ctx, obs, arm):
+        raise SkillFailure("not_holding", f"insert needs an object held in the {arm} gripper")
+    axis = np.asarray(R["z"], float)
+    follow = [("approach", {"distance": R["standoff"], "dir": axis})]
+    if getattr(ctx, "planner", None) is not None:
+        plan = plan_reach_group(ctx, obs, R, follow)
+        rot = plan["rot"]
+        for ch in rows_chunks(ctx, obs, arm, plan["entry"], cfg.joint_row_s):
+            obs = yield ch
+        if plan["via_rows"]:
+            for ch in rows_chunks(ctx, obs, arm, plan["via_rows"], cfg.cart_row_s):
+                obs = yield ch
+        check_arrival(ctx, obs, arm, plan["pre"], rot, "insert: align", tol_m=cfg.track_tol_m * 1.5)
+        for ch in rows_chunks(ctx, obs, arm, plan["follower_rows"][0], cfg.insert_row_s):
+            obs = yield ch
+        target = plan["poses"][0][0]
+    else:
+        rot = R["rot"]
+        ch, rot = compile_move(ctx, obs, arm, R["pre"], rot, allow_flip=False, what="insert: align")
+        obs = yield ch
+        check_arrival(ctx, obs, arm, R["pre"], rot, "insert: align", tol_m=cfg.track_tol_m * 1.5)
+        target = np.asarray(R["contact"], float)
+        obs = yield from line_moves(ctx, obs, arm, [target], rot, "insert")
+    _check_drop(ctx, obs, arm, True, "insert")
+    cur, _ = tcp_now(ctx, obs, arm)
+    inserted = float((cur - np.asarray(R["p"], float)) @ axis)          # 越过插入口的深度（负 = 还没到口）
+    short = float((target - cur) @ axis)
+    if short > cfg.insert_tol_m:
+        raise SkillFailure("blocked", f"insert: the held object stopped {short * 100:.1f} cm short of the commanded depth "
+                           f"({inserted * 100:.1f} cm past the insertion point)", inserted_m=round(inserted, 3),
+                           short_m=round(short, 3))
+    return {"inserted_m": round(inserted, 3)}, obs
+
+
+def atom_both_arms(ctx, R, job, obs):
+    """两只手同时各做一个原子操作：各自生成动作块，按步合成一块下发（两手各取自己那一块的手臂和夹爪，短的保持最后一点）；
+    一边先做完另一边接着做。哪一边失败整步就失败（报是哪只手）。"""
+    gens = {side: GENERATORS[nm](ctx, r, job, obs) for side, (nm, r) in R["sub"].items()}
+    results, pending, started = {}, {}, set()
+    send = {}
+    while True:
+        for side, g in list(gens.items()):
+            if side in pending:
+                continue
+            try:
+                ch = g.send(send[side]) if side in started else next(g)
+                started.add(side)
+            except StopIteration as stop:
+                res, _ = stop.value if stop.value else ({}, None)
+                results[side] = {"skill": R["sub"][side][0], "result": "executed", **_clean(res or {})}
+                del gens[side]
+                continue
+            except SkillFailure as f:
+                raise SkillFailure(f.reason, f"{side} arm ({R['sub'][side][0]}): {f.message}", arm=side, **f.details)
+            pending[side] = ch
+        if not pending:
+            break
+        if len(pending) == 2:
+            merged = ctx.merge_arm_chunks(pending["left"], pending["right"])
+        else:
+            merged = next(iter(pending.values()))
+        obs = yield merged
+        for side in pending:
+            send[side] = obs
+        pending = {}
+    return {"arms": results}, obs
+
+
 GENERATORS: dict[str, Callable] = {
     "look_at": atom_look_at, "reach": atom_reach, "approach": atom_approach, "close_gripper": atom_close,
     "open_gripper": atom_open, "move_hand": atom_move_hand, "rotate_wrist": atom_rotate, "pull_arc": atom_pull_arc,
     "shake": atom_shake, "move_both_hands": atom_move_both, "retract": atom_retract, "push_base": atom_push_base,
+    "insert": atom_insert, "both_arms": atom_both_arms,
 }
 
 
@@ -844,6 +1015,8 @@ def _pub(R: dict) -> dict:
         if isinstance(v, (list, tuple)):
             return [conv(x) for x in v]
         return v
+    if "sub" in R:
+        return {side: {nm: _pub(r)} for side, (nm, r) in R["sub"].items()}
     out = public({k: v for k, v in R.items() if k != "surface"})
     if R.get("surface") is not None:
         out["surface"] = conv(R["surface"])
@@ -879,7 +1052,9 @@ class SequenceJob:
 
     # 联合规划的分组：reach 之后同一只手的 approach / move_hand / rotate_wrist（中间可以夹这只手的开合爪）
     def followers_of(self, R) -> list:
-        k = next(i for i, it in enumerate(self.items) if it["R"] is R)
+        k = next((i for i, it in enumerate(self.items) if it["R"] is R), None)
+        if k is None:                                              # both_arms 里的子操作：单独规划（按常见后续预留）
+            return []
         out = []
         for it in self.items[k + 1:]:
             nm, r = it["name"], it["R"]
@@ -892,7 +1067,9 @@ class SequenceJob:
         return out
 
     def leader_of(self, R):
-        k = next(i for i, it in enumerate(self.items) if it["R"] is R)
+        k = next((i for i, it in enumerate(self.items) if it["R"] is R), None)
+        if k is None:
+            return None
         for it in reversed(self.items[:k]):
             nm, r = it["name"], it["R"]
             if nm in GRIP and r.get("arm") in (R["arm"], "both"):

@@ -24,10 +24,17 @@ def run_seq(ctx, w, steps, planned=False, max_chunks=300):
         ch = job.next_chunk(w.obs())
         if ch is None:
             return job
-        if planned:
-            execute_planned(w, ctx, ch)
-        else:
-            execute(w, ch)
+        for c in (ch["items"] if isinstance(ch, dict) and ch.get("kind") == "pair" else [ch]):   # both_arms 合成的一块
+            if planned:
+                execute_planned(w, ctx, c)
+            else:
+                execute(w, c)
+        if getattr(w, "floor_z", None) is not None:                      # 假的“插不进去”：手到不了这个高度以下
+            for a in L.ARMS:
+                if w.tcp[a][2] < w.floor_z:
+                    w.tcp[a][2] = w.floor_z
+                    if w.held[a]:
+                        w.objects[w.held[a]] = w.tcp[a].copy()
         n += 1
         assert n < max_chunks
 
@@ -292,7 +299,7 @@ def test_rule4_pull_arc_does_not_report_door_angle_to_the_model():
     ctx = FakeCtx(w)
     job = run_seq(ctx, w, _door_steps(w))
     step = job.steps[3]
-    assert set(step) - {"skill", "result", "pull_steps", "radius_prior_source", "trace"} == set()
+    assert set(step) - {"skill", "result", "pull_steps", "skipped_arc_points", "radius_prior_source", "trace"} == set()
     # trace（手绕估计转轴走过的角度）只进日志：启动器给模型的 skill_finished 里去掉 trace
 
 
@@ -350,3 +357,105 @@ def test_one_pass_prefers_strict_tier():
     ctx, w, R = _planned_reach(0.80)
     plan = A.plan_reach_group(ctx, w.obs(), R, A._virtual_followers(R))
     assert plan["tier"] == "strict"                                   # 严格档解得出就用严格档
+
+
+
+# ================================================================= 搬运保持姿态、圆弧容忍、insert、both_arms
+def _side_grasped_orange(w, ctx):
+    """侧抓（手指水平朝前）拿着橘子。"""
+    w.objects["orange"] = np.array([0.55, -0.1, 0.9])
+    job = run_seq(ctx, w, [("reach", {"arm": "right", "point": {"base": [0.55, -0.1, 0.9]}, "approach": "front"}),
+                           ("approach", {}), ("close_gripper", {})])
+    assert job.result["result"] == "executed", job.result
+    return w.rot["right"].copy()
+
+
+def test_place_keeps_held_object_orientation():
+    w = World()
+    ctx = FakeCtx(w)
+    rot0 = _side_grasped_orange(w, ctx)
+    assert abs(rot0[2, 2]) < 0.1                                        # 夹爪轴水平
+    job = run_seq(ctx, w, [("reach", {"point": {"base": [0.6, 0.1, 0.72]}, "standoff_m": 0.10, "insert_m": -0.05}),
+                           ("approach", {}), ("open_gripper", {})])
+    assert job.result["result"] == "executed", job.result
+    assert np.allclose(w.rot["right"], rot0, atol=1e-6)                 # 没转手：东西保持原来的姿态
+    assert np.allclose(w.objects["orange"], [0.6, 0.1, 0.77], atol=1e-6)   # 竖直下放到台面点上方 5 cm
+
+
+def test_keep_orientation_candidates_turn_about_vertical_only():
+    cfg = L.SkillConfig()
+    rot = L.grasp_rotation([1, 0, 0], [0.5, 0, 0.9])
+    R = {"rot": rot, "z": np.array([0, 0, -1.0]), "yaw_given": False, "keep_orientation": True}
+    rots = A._reach_rotations(cfg, R)
+    assert len(rots) == 13                                              # 0 和 ±15…±90
+    for _, r in rots:
+        assert abs(r[2, 2] - rot[2, 2]) < 1e-9                          # 绕竖直轴转：夹爪轴的高度分量不变
+
+
+def test_pull_arc_skips_a_few_unsolvable_points():
+    w = door_world()
+    ctx = FakeCtx(w)
+    steps = _door_steps(w)
+    run_seq(ctx, w, steps[:3])
+    orig, calls = ctx.compile, {"n": 0}
+
+    def flaky(obs, wps):
+        calls["n"] += 1
+        if calls["n"] in (2, 3):                                        # 圆弧上第 2、3 个点解不出
+            raise L.SkillFailure("ik_unreachable", "no IK")
+        return orig(obs, wps)
+    ctx.compile = flaky
+    job = run_seq(ctx, w, steps[3:])
+    assert job.result["result"] == "executed", job.result
+    assert job.steps[0]["skipped_arc_points"] == 2
+    w2 = door_world()
+    ctx2 = FakeCtx(w2)
+    run_seq(ctx2, w2, steps[:3])
+    o2 = ctx2.compile
+    ctx2.compile = lambda obs, wps: (_ for _ in ()).throw(L.SkillFailure("ik_unreachable", "no IK"))
+    job = run_seq(ctx2, w2, steps[3:])
+    assert job.result["reason"] == "ik_unreachable"                     # 连续 3 次解不出才停
+
+
+def test_insert_goes_straight_and_reports_depth():
+    w = World()
+    ctx = FakeCtx(w)
+    w.objects["peg"] = np.array([0.55, -0.1, 0.9])
+    run_seq(ctx, w, GRASP([0.55, -0.1, 0.9]))
+    rot0 = w.rot["right"].copy()
+    job = run_seq(ctx, w, [("insert", {"point": {"base": [0.6, 0.0, 0.85]}, "depth_m": 0.04})])
+    assert job.result["result"] == "executed", job.result
+    assert job.steps[0]["inserted_m"] == pytest.approx(0.04, abs=1e-6)
+    assert np.allclose(w.objects["peg"], [0.6, 0.0, 0.81], atol=1e-6) and np.allclose(w.rot["right"], rot0)
+    w.floor_z = 0.83                                                    # 插到一半被挡
+    job = run_seq(ctx, w, [("move_hand", {"direction": "up", "distance_m": 0.1}),
+                           ("insert", {"point": {"base": [0.6, 0.0, 0.85]}, "depth_m": 0.04})])
+    assert job.result["reason"] == "blocked" and job.result["failed_step"] == 2
+    assert job.result["inserted_m"] == pytest.approx(0.02, abs=1e-6)     # 停在插入口下 2 cm，差 2 cm 没插到位
+    w3 = World()
+    job = run_seq(FakeCtx(w3), w3, [("insert", {"arm": "right", "point": {"base": [0.6, 0.0, 0.85]}})])
+    assert job.result["reason"] == "not_holding"
+
+
+def test_both_arms_move_together_and_report_which_arm_failed():
+    w = World()
+    ctx = FakeCtx(w)
+    def merge(a, b):                                                    # 同启动器：每只手的夹爪取自己那一块
+        if a["kind"] == "grip" and b["kind"] == "grip":
+            return {"kind": "grip", "grips": [a["grips"][0], b["grips"][1]]}
+        return {"kind": "pair", "items": [a, b]}
+    ctx.merge_arm_chunks = merge
+    w.objects["box_l"] = np.array([0.5, 0.2, 0.9])
+    w.objects["box_r"] = np.array([0.5, -0.2, 0.9])
+    job = run_seq(ctx, w, [("both_arms", {"left": {"reach": {"point": {"base": [0.5, 0.2, 0.9]}, "approach": "top"}},
+                                          "right": {"reach": {"point": {"base": [0.5, -0.2, 0.9]}, "approach": "top"}}}),
+                           ("both_arms", {"left": {"approach": {}}, "right": {"approach": {}}}),
+                           ("both_arms", {"left": {"close_gripper": {}}, "right": {"close_gripper": {}}})])
+    assert job.result["result"] == "executed", job.result
+    assert w.held == {"left": "box_l", "right": "box_r"}
+    assert set(job.steps[0]["arms"]) == {"left", "right"}
+    job = run_seq(ctx, w, [("both_arms", {"left": {"move_hand": {"direction": "up", "distance_m": 0.1}},
+                                          "right": {"reach": {"point": {"base": [1.7, -0.2, 0.9]}}}})])
+    assert job.result["reason"] == "ik_unreachable" and job.result["arm"] == "right"
+    job = run_seq(ctx, w, [("both_arms", {"left": {"pull_arc": {"direction": "left"}}})])
+    assert job.result["reason"] == "invalid_args"

@@ -112,6 +112,12 @@ class SkillConfig:
     cand_offset_yaw_step_deg: float = 45.0
     # 规划提速（12-02：解不出时一次要 1–12 分钟）：总预算；已有严格档的解后再试其他转角的时长
     plan_budget_s: float = 60.0
+    carry_yaw_span_deg: float = 90.0   # 拿着东西 reach（保持姿态）时绕竖直轴的候选范围（每 cand_yaw_step_deg）
+    arc_max_consecutive_failures: int = 3
+    insert_pre_m: float = 0.05         # insert：先在插入口外多远对准（genie PlaceConfig.pre_insert_offset 常用 0.02–0.1）
+    insert_depth_m: float = 0.03       # 缺省插过插入口多深
+    insert_row_s: float = 0.6          # 插入段每个反解点之间的时间（慢）
+    insert_tol_m: float = 0.01         # 插到离指令深度差多少以内算插到位   # pull_arc 圆弧上连续几个点解不出才停（genie OpenConfig 同值）
     plan_good_enough_s: float = 8.0
 
     @classmethod
