@@ -127,11 +127,12 @@ class ArmPlanner:
             except PlanError as e:
                 raise PlanError(f"{first}; after lifting: {e}")
 
-    def plan_poses(self, poses, anchor, home, side, cur_tcp, cur_rot, lift_to_z, n=60, floor_z=None) -> dict:
+    def plan_poses(self, poses, anchor, home, side, cur_tcp, cur_rot, lift_to_z, n=60, floor_z=None, floors=None) -> dict:
         """一串原子操作的联合规划（MoveIt Task Constructor 式；K02 参考解的推广）：poses = [(夹爪中心, 姿态), …] 依次经过。
         在 anchor（最受约束的那个位姿，一般是接触点）上多初值求解，往前反解到 poses[0]、往后正解到最后，整串都满足约束
         （肘部朝外、关节余量）的分支里，按 poses[0] 离 home 的关节距离从近到远试“从当前姿态进入”。
-        返回 {"entry": 进入关节点列, "segments": [poses[j] → poses[j+1] 的关节点列…], "cost"}；都不行抛 PlanError。"""
+        floors：进入时下探门限按顺序试（如 [None（严格）, 放宽的高度]），所有分支先试第一档、都不行再试下一档；逆解和整串
+        反解只做一遍（12-02 提速：原来严格 / 放宽各算一遍）。返回 {"entry", "segments", "cost", "tier": 用的是第几档}。"""
         s = self.sl(side)
         seeds = [list(home)]
         for _ in range(n):
@@ -174,13 +175,14 @@ class ArmPlanner:
             cost = max(abs(a - b) for a, b in zip(qpose[0][s], list(home)[s]))
             cands.append((cost, qpose[0], segs))
         cands.sort(key=lambda c: c[0])
-        for cost, q0, segs in cands:
-            try:
-                entry = self.entry(home, q0, cur_tcp, cur_rot, lift_to_z, side, floor_z=floor_z)
-            except PlanError as e:
-                errs.append(str(e)[:80])
-                continue
-            return {"entry": entry, "segments": segs, "cost": cost}
+        for ti, fz in enumerate(floors if floors is not None else [floor_z]):
+            for cost, q0, segs in cands:
+                try:
+                    entry = self.entry(home, q0, cur_tcp, cur_rot, lift_to_z, side, floor_z=fz)
+                except PlanError as e:
+                    errs.append(str(e)[:80])
+                    continue
+                return {"entry": entry, "segments": segs, "cost": cost, "tier": ti}
         raise PlanError(f"{len(cands)} candidate arm configurations, none works for the whole sequence"
                         + (f" ({errs[-1]})" if errs else ""))
 

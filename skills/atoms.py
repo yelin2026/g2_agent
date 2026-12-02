@@ -363,7 +363,10 @@ def plan_reach_group(ctx, obs, R, followers):
     cur_tcp, cur_rot = tcp_now(ctx, obs, arm)
     errs = []
 
-    def attempt(off, yaw, rk, tier, seeds):
+    import time as _time
+    t0 = _time.monotonic()
+
+    def attempt(off, yaw, rk, seeds):
         pre = np.asarray(R["pre"], float) + off
         fp = _follower_poses(pre, rk, followers)
         poses = [(pre, rk)] + fp
@@ -378,37 +381,55 @@ def plan_reach_group(ctx, obs, R, followers):
                 anchor = k0 + 1 + j
                 break
         lowest = min(p[2] for p, _ in poses)
-        if tier == "strict":
-            floor_z = None
-        elif rk[2, 2] < -0.7:                                      # 从上往下：手不低于抓取点上方 6 cm
-            floor_z = lowest + cfg.entry_floor_above_m
-        else:                                                      # 侧向（门把手）：进入时手会略低于把手高度，放到下方 6 cm
-            floor_z = lowest - cfg.entry_floor_side_below_m
+        if rk[2, 2] < -0.7:                                        # 放宽档 从上往下：手不低于抓取点上方 6 cm
+            relaxed = lowest + cfg.entry_floor_above_m
+        else:                                                      # 放宽档 侧向（门把手）：进入时手会略低于把手，放到下方 6 cm
+            relaxed = lowest - cfg.entry_floor_side_below_m
         try:
             plan = pl.plan_poses(poses, anchor, home, arm, cur_tcp, cur_rot,
-                                 lift_to_z=(via if via is not None else pre)[2], n=seeds, floor_z=floor_z)
+                                 lift_to_z=(via if via is not None else pre)[2], n=seeds, floors=[None, relaxed])
         except PlanError as e:
-            errs.append(f"{tier} yaw {yaw:.0f} off {np.linalg.norm(off) * 100:.0f}cm: {e}"[:120])
+            errs.append(f"yaw {yaw:.0f} off {np.linalg.norm(off) * 100:.0f}cm: {e}"[:120])
             return None
         segs = plan["segments"]
         return {"rot": rk, "yaw": yaw, "offset": off, "entry": plan["entry"],
-                "via_rows": segs[0] if via is not None else [], "follower_rows": segs[k0:], "tier": tier,
-                "cost": plan["cost"], "poses": fp, "pre": pre}
+                "via_rows": segs[0] if via is not None else [], "follower_rows": segs[k0:],
+                "tier": ("strict", "relaxed")[plan["tier"]], "cost": plan["cost"], "poses": fp, "pre": pre}
+
+    def over(limit):
+        return _time.monotonic() - t0 > limit
+
+    def best_of(found):
+        return min(found, key=lambda p: (p["tier"] != "strict", p["cost"]))
 
     zero = np.zeros(3)
-    for tier in ("strict", "relaxed"):                             # 1. 模型给的点本身
-        found = [p for p in (attempt(zero, y, rk, tier, cfg.plan_seeds) for y, rk in _reach_rotations(cfg, R)) if p]
-        if found:
-            return min(found, key=lambda p: p["cost"])
-    for off in _offsets(cfg, R["z"]):                              # 2. 点附近 ±1–2 cm
-        found = [p for p in (attempt(off, y, rk, "relaxed", cfg.cand_offset_seeds)
-                             for y, rk in _reach_rotations(cfg, R, cfg.cand_offset_yaw_step_deg)) if p]
-        if found:
-            return min(found, key=lambda p: p["cost"])
+    # 1. 模型给的点本身：转角按离当前夹爪姿态从近到远试；有了严格档的解、又超过 plan_good_enough_s 就不再试；总预算 plan_budget_s
+    rots = sorted(_reach_rotations(cfg, R), key=lambda yr: rotation_angle(cur_rot, yr[1]))
+    found = []
+    for y, rk in rots:
+        if over(cfg.plan_budget_s) or (any(p["tier"] == "strict" for p in found) and over(cfg.plan_good_enough_s)):
+            break
+        p = attempt(zero, y, rk, cfg.plan_seeds)
+        if p:
+            found.append(p)
+    if found:
+        return best_of(found)
+    # 2. 点附近 ±1–2 cm（少几个转角、少一些初值），第一个解得出的就用
+    for off in _offsets(cfg, R["z"]):
+        for y, rk in _reach_rotations(cfg, R, cfg.cand_offset_yaw_step_deg):
+            if over(cfg.plan_budget_s):
+                errs.append(f"planning budget {cfg.plan_budget_s:.0f} s used up")
+                break
+            p = attempt(off, y, rk, cfg.cand_offset_seeds)
+            if p:
+                return p
+        if over(cfg.plan_budget_s):
+            break
     P = R["contact"]
     raise SkillFailure("ik_unreachable", f"reach: no collision-free configuration of the {arm} arm reaches "
                        f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and then carries out the following "
-                       f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4])
+                       f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4],
+                       planning_s=round(_time.monotonic() - t0, 1))
 
 
 def _group_reachable(ctx, obs, R, followers) -> bool:

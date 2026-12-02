@@ -336,3 +336,17 @@ def test_holding_uses_command_not_just_measured_opening():
     assert not A.holding(ctx, w.obs(), "left")                         # 指令张开：没握
     w.grip_meas = [0.0, -0.91]                                         # 合到底：空的
     assert not A.holding(ctx, w.obs(), "right")
+
+
+def test_planning_budget_stops_search():
+    ctx, w, R = _planned_reach(0.80)
+    ctx.cfg.plan_budget_s = 0.0                                        # 预算用完：不再试候选，直接报 ik_unreachable
+    with pytest.raises(L.SkillFailure) as e:
+        A.plan_reach_group(ctx, w.obs(), R, A._virtual_followers(R))
+    assert e.value.reason == "ik_unreachable" and "budget" in " ".join(e.value.details["tried"])
+
+
+def test_one_pass_prefers_strict_tier():
+    ctx, w, R = _planned_reach(0.80)
+    plan = A.plan_reach_group(ctx, w.obs(), R, A._virtual_followers(R))
+    assert plan["tier"] == "strict"                                   # 严格档解得出就用严格档

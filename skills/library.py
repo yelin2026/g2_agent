@@ -108,8 +108,11 @@ class SkillConfig:
     cand_yaw_step_deg: float = 15.0    # 从上往下、没给两指朝向：0–165° 每 15°
     cand_yaw_span_deg: float = 30.0    # 给了朝向或侧向接近：只在 ±30° 内
     cand_offsets_m: tuple = (0.01, 0.02)   # 模型给的点本身都解不出时，垂直接近方向的平面里再试 ±1、±2 cm
-    cand_offset_seeds: int = 20
-    cand_offset_yaw_step_deg: float = 30.0
+    cand_offset_seeds: int = 12
+    cand_offset_yaw_step_deg: float = 45.0
+    # 规划提速（12-02：解不出时一次要 1–12 分钟）：总预算；已有严格档的解后再试其他转角的时长
+    plan_budget_s: float = 60.0
+    plan_good_enough_s: float = 8.0
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> "SkillConfig":
