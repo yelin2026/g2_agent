@@ -355,6 +355,29 @@ class A2ACtx:
                           n_arm=len(self.spec.left_joints), elbow_min_y=c.elbow_min_y,
                           joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
 
+    # ---- 身体（set_posture）：body 关节 = 升降 / 前倾 / 侧倾 / 转腰（Agent2Act 的路点只开放 waist_yaw，这里直接给 body 行）
+    def body_now(self, obs):
+        from agent2act.domain.actions import body_start
+        return list(body_start(obs, self.spec))
+
+    def body_measured(self, obs):
+        return list(obs.body or self.body_now(obs))
+
+    def body_limits(self):
+        return [tuple(l) for l in self.spec.body_limits]
+
+    def body_chunk(self, obs, target, dur_s):
+        steps = max(1, math.ceil(dur_s / self.spec.dt_s))
+        ch = self._hold(obs, steps)
+        b0 = list(ch.body[0]) if ch.body else self.body_now(obs)
+        lim = self.body_limits()
+        b1 = [min(h, max(l, v)) for v, (l, h) in zip(target, lim)]
+        for k in range(ch.steps):
+            f = 0.5 - 0.5 * math.cos(math.pi * (k + 1) / ch.steps)
+            ch.body[k] = [x + f * (y - x) for x, y in zip(b0, b1)]
+        ch.metadata.update(compiler="skill:posture")
+        return ch
+
     def merge_arm_chunks(self, left_ch, right_ch):
         """both_arms：左手那一块取左臂和左夹爪、右手那一块取右臂和右夹爪，按步合成一块；短的那块保持最后一点。
         两块都是关节指令（JOINT_ABS）才能合；腰 / 底盘取左手那块的（原子操作不动腰，底盘由守底盘统一给）。"""

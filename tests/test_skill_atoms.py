@@ -13,7 +13,7 @@ from tests.test_skills import (LIM, UP, FakeCtx, PlannedCtx, World, door_world, 
                                fake_ik)
 
 
-def run_seq(ctx, w, steps, planned=False, max_chunks=300):
+def run_seq(ctx, w, steps, planned=False, max_chunks=300, on_chunk=None):
     obs = w.obs()
     try:
         job = A.SequenceJob(ctx, obs, steps)
@@ -24,11 +24,17 @@ def run_seq(ctx, w, steps, planned=False, max_chunks=300):
         ch = job.next_chunk(w.obs())
         if ch is None:
             return job
+        if isinstance(ch, dict) and ch.get("kind") == "body":            # set_posture
+            w.body = list(ch["target"])
+            n += 1
+            continue
         for c in (ch["items"] if isinstance(ch, dict) and ch.get("kind") == "pair" else [ch]):   # both_arms 合成的一块
             if planned:
                 execute_planned(w, ctx, c)
             else:
                 execute(w, c)
+        if on_chunk is not None:
+            on_chunk(w, ch)
         if getattr(w, "floor_z", None) is not None:                      # 假的“插不进去”：手到不了这个高度以下
             for a in L.ARMS:
                 if w.tcp[a][2] < w.floor_z:
@@ -459,3 +465,86 @@ def test_both_arms_move_together_and_report_which_arm_failed():
     assert job.result["reason"] == "ik_unreachable" and job.result["arm"] == "right"
     job = run_seq(ctx, w, [("both_arms", {"left": {"pull_arc": {"direction": "left"}}})])
     assert job.result["reason"] == "invalid_args"
+
+
+
+# ================================================================= set_gripper、push_arc、wipe、give、set_posture
+def test_set_gripper_partial_closure():
+    w = World()
+    ctx = FakeCtx(w)
+    job = run_seq(ctx, w, [("set_gripper", {"arm": "right", "closure": 0.4})])
+    assert job.result["result"] == "executed", job.result
+    assert w.grip_cmd[1] == pytest.approx(0.4 * ctx.cfg.gripper_closed)
+    job = run_seq(ctx, w, [("set_gripper", {"arm": "right", "closure": 1.5})])
+    assert job.result["reason"] == "invalid_args"
+
+
+def test_push_arc_pushes_along_the_arc_away_from_the_robot():
+    # 往外开的门（推开）：手贴到门面（reach normal + approach，不合爪），沿圆弧往离开机器人的方向推
+    w = door_world()
+    w.reach = 1.3                                                      # 往外推时手要伸得更远
+    ctx = FakeCtx(w)
+    u, v, _ = w.cam.project(w.door["handle0"])
+    run_seq(ctx, w, [("reach", {"arm": "left", "point": {"camera": "head", "pixel": [u, v]}, "approach": "normal"}),
+                     ("approach", {})])
+    w.door["grasped_by"] = "left"                                      # 假仿真：手贴着门推时门跟着手走
+    x0 = w.tcp["left"][0]
+    job = run_seq(ctx, w, [("push_arc", {"arm": "left", "direction": "left", "target_deg": 40})])
+    assert job.result["result"] == "executed", job.result
+    assert w.tcp["left"][0] > x0 + 0.1                                 # 往前推（离开机器人）
+    assert 30 <= w.door["angle"] <= 50
+
+
+def test_wipe_rasters_the_area():
+    w = World()
+    ctx = FakeCtx(w)
+    seen = []
+    c0 = w.tcp["right"].copy()
+    job = run_seq(ctx, w, [("wipe", {"arm": "right", "size_m": [0.2, 0.1], "passes": 3, "press_m": 0.01})],
+                  on_chunk=lambda ww, ch: seen.append(ww.tcp["right"].copy()))
+    assert job.result["result"] == "executed", job.result
+    assert job.steps[0]["strokes_done"] == 3
+    pts = np.array(seen)
+    assert pts[:, 1].max() - pts[:, 1].min() == pytest.approx(0.2, abs=1e-6)   # 左右擦满 20 cm
+    assert pts[:, 2].min() == pytest.approx(c0[2] - 0.01, abs=1e-6)          # 往下压 1 cm
+    assert np.allclose(w.tcp["right"], c0)                                    # 回到起点
+
+
+def test_give_releases_when_pulled_and_fails_when_nobody_takes():
+    w = World()
+    ctx = FakeCtx(w)
+    w.objects["cup"] = np.array([0.55, -0.1, 0.9])
+    run_seq(ctx, w, GRASP([0.55, -0.1, 0.9]))
+    polls = {"n": 0}
+
+    def person(ww, ch):
+        if ch.get("kind") == "grip" and ch["grips"][1] < -0.5:            # 等人接的那几拍
+            polls["n"] += 1
+            if polls["n"] == 3:
+                ww.tcp["right"] = ww.tcp["right"] + np.array([0.03, 0, 0])   # 第 3 拍对方拉了一下
+    job = run_seq(ctx, w, [("give", {"point": {"base": [0.6, -0.2, 1.0]}, "timeout_s": 10})], on_chunk=person)
+    assert job.result["result"] == "executed", job.result
+    assert job.steps[0]["handed_over"] and w.held["right"] is None
+    w2 = World()
+    ctx2 = FakeCtx(w2)
+    w2.objects["cup"] = np.array([0.55, -0.1, 0.9])
+    run_seq(ctx2, w2, GRASP([0.55, -0.1, 0.9]))
+    job = run_seq(ctx2, w2, [("give", {"point": {"base": [0.6, -0.2, 1.0]}, "timeout_s": 2})])
+    assert job.result["reason"] == "not_taken" and w2.held["right"] == "cup"
+
+
+def test_set_posture_height_and_lean():
+    w = World()
+    w.body = [-0.85, 1.7, -0.85, 0.0, 0.3]
+    ctx = FakeCtx(w)
+    ctx.body_now = lambda obs: list(w.body)
+    ctx.body_limits = lambda: [(-1.06, 0.0), (0.0, 2.65), (-1.91, 1.57), (-0.43, 0.43), (-3.05, 3.05)]
+    ctx.body_chunk = lambda obs, target, dur: {"kind": "body", "target": list(target)}
+    job = run_seq(ctx, w, [("set_posture", {"height": "low", "lean_deg": 20})])
+    assert job.result["result"] == "executed", job.result
+    a = -w.body[0]
+    assert w.body[1] == pytest.approx(2 * a) and w.body[2] == pytest.approx(-a + math.radians(20))
+    assert w.body[4] == 0.3                                            # 转腰不动
+    assert job.steps[0]["hip_height_m"] == pytest.approx(0.144 + 0.74 * math.cos(0.85) - 0.12, abs=1e-3)
+    job = run_seq(ctx, w, [("set_posture", {"height_delta_m": -0.15})])  # 比最低还低：越界
+    assert job.result["reason"] == "out_of_range"

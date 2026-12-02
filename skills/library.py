@@ -117,7 +117,16 @@ class SkillConfig:
     insert_pre_m: float = 0.05         # insert：先在插入口外多远对准（genie PlaceConfig.pre_insert_offset 常用 0.02–0.1）
     insert_depth_m: float = 0.03       # 缺省插过插入口多深
     insert_row_s: float = 0.6          # 插入段每个反解点之间的时间（慢）
-    insert_tol_m: float = 0.01         # 插到离指令深度差多少以内算插到位   # pull_arc 圆弧上连续几个点解不出才停（genie OpenConfig 同值）
+    insert_tol_m: float = 0.01         # 插到离指令深度差多少以内算插到位
+    give_poll_s: float = 0.5           # give：等人接时每次观察的间隔
+    give_pull_m: float = 0.015         # 手被拉离指令位置超过这么多 = 对方抓住了
+    give_grip_change: float = 0.05     # 或者夹爪开合变了这么多
+    # set_posture（G2 body 关节 1–3：小腿 0.36 m、大腿 0.38 m，URDF G2_crsB_90D）
+    posture_hip_base_m: float = 0.144
+    posture_leg_m: float = 0.74
+    posture_normal_a: float = 0.85     # 缺省姿态 [-0.85, 1.7, -0.85, 0, 0]
+    posture_speed_rad_s: float = 0.6
+    posture_tol_rad: float = 0.1   # pull_arc 圆弧上连续几个点解不出才停（genie OpenConfig 同值）
     plan_good_enough_s: float = 8.0
 
     @classmethod

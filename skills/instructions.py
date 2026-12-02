@@ -5,7 +5,8 @@ from __future__ import annotations
 from .geometry import attached_size
 
 ATOM_LIST = ["navigate_to", "look_at", "reach", "approach", "close_gripper", "open_gripper", "move_hand", "rotate_wrist",
-             "pull_arc", "insert", "shake", "move_both_hands", "both_arms", "retract", "push_base"]
+             "pull_arc", "push_arc", "insert", "set_gripper", "wipe", "give", "shake", "move_both_hands", "both_arms",
+             "set_posture", "retract", "push_base"]
 
 
 def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
@@ -60,6 +61,8 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "the reach target. Touching things at the end is normal. Failure: blocked (stopped well before the target).",
         "  close_gripper: {\"arm\"}  close and hold. Failure: closed_empty (nothing between the fingers).",
         "  open_gripper: {\"arm\": \"left\" | \"right\" | \"both\"}  open (release).",
+        "  set_gripper: {\"arm\", \"closure\": 0..1}  set the gripper opening (0 = fully open, 1 = fully closed), e.g. "
+        "to squeeze tongs or hold something soft; reports the measured closure, no failure.",
         "  move_hand: {\"arm\", \"direction\": <direction>, \"distance_m\": 0.10}  move the gripper in a straight line "
         "keeping its orientation: lift (up 0.10–0.15), lower onto a surface (down), back off (retreat 0.08), press a "
         "button (down 0.03–0.05 after reaching 5 cm above it), push or pull. Failures: blocked, slipped (a held object "
@@ -74,6 +77,18 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "and from how the handle actually moves, and stops at about target_deg without releasing. A drawer is pulled "
         "with move_hand retreat instead. Failures: blocked, slipped, no_progress, ik_unreachable. It does "
         "not report the door angle: check it in the images.",
+        "  push_arc: {\"arm\", \"direction\": \"left\" | \"right\" | \"up\" | \"down\", \"target_deg\": 60}  "
+        "push a door / lid along its arc AWAY from the robot without grasping: first put the hand on its surface (reach "
+        "with approach \"normal\" on the door surface + approach); direction is the hinge side as seen from the robot; "
+        "it pushes about target_deg (use it to close a door that opened toward you, or to push open a door that swings "
+        "away). Failures: blocked, no_progress, ik_unreachable.",
+        "  wipe: {\"arm\", \"size_m\": [0.20, 0.10], \"passes\": 3, \"press_m\": 0.01}  wipe back and forth over an area "
+        "centred where the hand (or the held tool) is now, pressing press_m into the surface: put the tool on the "
+        "surface first (reach + approach). The surface is the one the last reach of this arm saw (else a table top). "
+        "Failures: blocked, slipped.",
+        "  give: {\"arm\", \"point\": <point where the person's hand is>, \"timeout_s\": 20}  hold the held object out at "
+        "the point (keeping its orientation), wait until the person pulls it (the hand is pulled away or the grip "
+        "changes), then open and back off. Failure: not_taken (nobody took it; still holding), plus reach failures.",
         "  insert: {\"arm\", \"point\": <point at the opening: hole, slot, cup mouth>, \"direction\": <direction> (down), "
         "\"pre_m\": 0.05, \"depth_m\": 0.03}  with an object held, line it up pre_m before the point along direction "
         "keeping the current gripper orientation (turn the object first with rotate_wrist if it must be aligned), then "
@@ -85,6 +100,10 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "arm at the same time (reach, approach, move_hand, rotate_wrist, close_gripper, open_gripper, insert), e.g. both "
         "hands reaching the two handles of a pot, then approach, then close. Each arm is planned on its own (the arms "
         "are not checked against each other); if either side fails the step fails and the message says which arm.",
+        "  set_posture: {\"height\": \"low\" | \"normal\" | \"high\"} or {\"height_delta_m\": -0.12..0.22}, "
+        "{\"lean_deg\": -20..45}  lower / raise the body (low ≈ 12 cm lower, high ≈ 22 cm higher than normal) and lean "
+        "the torso forward (positive) to reach low shelves or look down; the arms and head camera move with the torso. "
+        "Failures: out_of_range, blocked.",
         "  retract: {\"arm\": \"left\" | \"right\" | \"both\"}  bring the arm(s) back close to the body; an arm holding "
         "something carries it in front of the body (do this before navigate_to).",
         "  push_base: {\"goal\": <navigate_to goal>}  with a cart handle grasped, drive base and cart together to the "

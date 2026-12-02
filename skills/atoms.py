@@ -32,8 +32,10 @@ from .library import (ARMS, SkillFailure, is_holding, _approach_vec, _arm, _clea
                       grip_value, line_moves, public, resolve_point, rows_chunks, set_grip, tcp_now)
 
 ATOMS = ("look_at", "reach", "approach", "close_gripper", "open_gripper", "move_hand", "rotate_wrist", "pull_arc", "shake",
-         "move_both_hands", "retract", "push_base", "insert", "both_arms")
-BOTH_ARMS_ATOMS = ("reach", "approach", "move_hand", "rotate_wrist", "close_gripper", "open_gripper", "insert")
+         "move_both_hands", "retract", "push_base", "insert", "both_arms", "set_gripper", "push_arc", "wipe", "give",
+         "set_posture")
+BOTH_ARMS_ATOMS = ("reach", "approach", "move_hand", "rotate_wrist", "close_gripper", "open_gripper", "insert",
+                   "set_gripper")
 FOLLOWERS = ("approach", "move_hand", "rotate_wrist")        # 可以和前面的 reach 联合规划
 GRIP = ("close_gripper", "open_gripper")
 
@@ -52,6 +54,11 @@ ALLOWED_ARGS = {
     "push_base": {"goal"},
     "insert": {"arm", "point", "direction", "pre_m", "depth_m"},
     "both_arms": {"left", "right"},
+    "set_gripper": {"arm", "closure"},
+    "push_arc": {"arm", "direction", "target_deg"},
+    "wipe": {"arm", "size_m", "passes", "press_m"},
+    "give": {"arm", "point", "timeout_s"},
+    "set_posture": {"height", "height_delta_m", "lean_deg"},
 }
 DIRECTIONS = {"up": UP, "down": -UP, "forward": np.array([1.0, 0, 0]), "back": np.array([-1.0, 0, 0]),
               "left": np.array([0, 1.0, 0]), "right": np.array([0, -1.0, 0])}
@@ -345,6 +352,45 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
         return {"arm": arm, "p": P, "z": axis, "rot": rot, "contact": P + axis * depth, "pre": P - axis * pre,
                 "standoff": pre + depth, "insert": depth, "yaw_given": True, "no_rotation": True, "surface": None,
                 "holding": True, "keep_orientation": False, "approach_name": "insert", "_point": pt}
+    if name == "set_gripper":
+        a = args.get("arm")
+        arm = "both" if a == "both" else _seq_arm(seq, ctx, obs, a)
+        c = _range(_num(args.get("closure"), "closure"), 0.0, 1.0, "closure")
+        return {"arm": arm, "closure": c}
+    if name == "push_arc":
+        arm = _seq_arm(seq, ctx, obs, args.get("arm"))
+        direction = args.get("direction")
+        if direction not in ("left", "right", "up", "down"):
+            raise SkillFailure("invalid_args", "direction must be left, right, up or down (the hinge side)")
+        tdeg = _range(_num(args.get("target_deg", 60.0), "target_deg"), 5.0, 120.0, "target_deg")
+        return {"arm": arm, "direction": direction, "target_deg": tdeg, "push": True}
+    if name == "wipe":
+        arm = _seq_arm(seq, ctx, obs, args.get("arm"))
+        size = args.get("size_m", [0.20, 0.10])
+        if not isinstance(size, (list, tuple)) or len(size) != 2:
+            raise SkillFailure("invalid_args", "size_m must be [width, height] in metres")
+        w_, h_ = (_range(_num(v, "size_m"), 0.02, 0.6, "size_m") for v in size)
+        passes = int(_range(_num(args.get("passes", 3), "passes"), 1, 10, "passes"))
+        press = _range(_num(args.get("press_m", 0.01), "press_m"), 0.0, 0.03, "press_m")
+        return {"arm": arm, "size": (w_, h_), "passes": passes, "press": press}
+    if name == "give":
+        sub = resolve_atom(ctx, obs, "reach", {k: v for k, v in {"arm": args.get("arm"), "point": args.get("point"),
+                                                               "standoff_m": 0.02}.items() if v is not None}, seq)
+        if not sub["holding"]:
+            raise SkillFailure("not_holding", f"give needs an object held in the {sub['arm']} gripper")
+        sub["reach_only"] = True
+        t = _range(_num(args.get("timeout_s", 20.0), "timeout_s"), 2.0, 60.0, "timeout_s")
+        return {"arm": sub["arm"], "reach": sub, "timeout_s": t}
+    if name == "set_posture":
+        lean = math.radians(_range(_num(args.get("lean_deg", 0.0), "lean_deg"), -20.0, 45.0, "lean_deg"))
+        if "height_delta_m" in args:
+            dh = _range(_num(args["height_delta_m"], "height_delta_m"), -0.15, 0.30, "height_delta_m")
+        else:
+            lv = args.get("height", "normal")
+            if lv not in ("low", "normal", "high"):
+                raise SkillFailure("invalid_args", "height must be low, normal or high (or give height_delta_m)")
+            dh = {"low": -0.12, "normal": 0.0, "high": 0.22}[lv]
+        return {"height_delta": dh, "lean": lean}
     if name == "both_arms":
         sub = {}
         for side in ARMS:
@@ -747,7 +793,9 @@ def atom_pull_arc(ctx, R, job, obs):
     """握着把手沿圆弧拉：门面法向 = reach 时深度估的（没有就按夹爪接近方向的反方向），转轴在“拉开方向”那一侧的门边附近
     （先验 = reach 时沿门面找到的门边，找不到用 door_radius_prior_m），每步按手实际走到哪修正半径。到目标角度停（不松手）。"""
     cfg, arm = ctx.cfg, R["arm"]
-    if not holding(ctx, obs, arm):
+    push = bool(R.get("push"))
+    what = "push_arc" if push else "pull_arc"
+    if not push and not holding(ctx, obs, arm):
         raise SkillFailure("not_holding", f"pull_arc needs the handle grasped first (the {arm} gripper is not holding)")
     T0, rot0 = tcp_now(ctx, obs, arm)
     mem = _mem_arm(ctx, arm)
@@ -781,11 +829,13 @@ def atom_pull_arc(ctx, R, job, obs):
 
     v0 = T0 - hinge(r)
     s = 1.0 if (axis_angle(a, 0.05) @ v0 - v0) @ n > 0 else -1.0
+    if push:                                                       # 推（关门 / 推开）：手往离开机器人的方向沿圆弧走
+        s = -s
     theta_act, best, stall, hist = 0.0, 0.0, 0, []
     ik_fails, skipped = 0, 0
     for it in range(cfg.door_max_iters):
         H = hinge(r)
-        th_cmd = min(target + math.radians(5), theta_act + math.radians(cfg.door_step_deg))
+        th_cmd = min(target + math.radians(5), theta_act + math.radians(cfg.door_step_deg) * (1 + ik_fails))
         Rm = axis_angle(a, s * th_cmd)
         goal = H + Rm @ (T0 - H)
         rot = Rm @ rot0
@@ -796,11 +846,10 @@ def atom_pull_arc(ctx, R, job, obs):
             ik_fails += 1
             skipped += 1
             if ik_fails >= cfg.arc_max_consecutive_failures:
-                raise SkillFailure("ik_unreachable", f"pull_arc: the {arm} arm cannot follow the arc beyond about "
+                raise SkillFailure("ik_unreachable", f"{what}: the {arm} arm cannot follow the arc beyond about "
                                    f"{math.degrees(theta_act):.0f} deg from here", angle_deg=round(math.degrees(theta_act), 1),
                                    detail=ex.message, trace=hist)
-            theta_act = theta_act + math.radians(cfg.door_step_deg)   # 只用来决定下一步往哪拉，下一步按实测重算
-            continue
+            continue                                               # 下一步的指令角再往前一步（跳过这个点）
         ik_fails = 0
         obs = yield ch
         p, _ = tcp_now(ctx, obs, arm)
@@ -817,7 +866,7 @@ def atom_pull_arc(ctx, R, job, obs):
         theta_act = s * _signed_angle(T0 - H, p - H, a)
         hist.append({"cmd_deg": round(math.degrees(th_cmd), 1), "est_deg": round(math.degrees(theta_act), 1),
                      "r": round(r, 3), "grip": round(g, 3)})
-        if ctx.cfg.is_empty(g):
+        if not push and ctx.cfg.is_empty(g):
             raise SkillFailure("slipped", f"the handle slipped out of the {arm} gripper while pulling "
                                f"(after about {math.degrees(max(theta_act, 0)):.0f} deg of hand travel)", trace=hist)
         err = float(np.linalg.norm(p - goal))
@@ -995,11 +1044,111 @@ def atom_both_arms(ctx, R, job, obs):
     return {"arms": results}, obs
 
 
+def atom_set_gripper(ctx, R, job, obs):
+    """夹爪开到指定程度：closure 0 = 全开，1 = 全合（夹工具 / 软东西时只合一部分）。不判成败，报实测开合。"""
+    cfg = ctx.cfg
+    v = cfg.gripper_open + R["closure"] * (cfg.gripper_closed - cfg.gripper_open)
+    obs = yield set_grip(ctx, obs, R["arm"], v)
+    arms = list(ARMS) if R["arm"] == "both" else [R["arm"]]
+    meas = {a: round((grip_value(ctx, obs, a) - cfg.gripper_open) / (cfg.gripper_closed - cfg.gripper_open), 3)
+            for a in arms}
+    return {"closure_measured": meas}, obs
+
+
+def atom_wipe(ctx, R, job, obs):
+    """在手当前所在的面上来回擦：以当前夹爪中心为区域中心，size_m = [宽, 高]，passes 道来回，每道往面里压 press_m。
+    面的法向取这只手上次 reach 看到的面（没有就当水平台面）。拿着的工具掉了 = slipped；推不动 = blocked。"""
+    cfg, arm = ctx.cfg, R["arm"]
+    was = holding(ctx, obs, arm)
+    c0, rot = tcp_now(ctx, obs, arm)
+    surf = (_mem_arm(ctx, arm) or {}).get("surface")
+    n = np.asarray(surf["n"], float) if surf is not None else UP.copy()      # 指向机器人 / 朝上
+    side = np.array([0.0, 1.0, 0.0])
+    e1 = side - (side @ n) * n
+    e1 = unit(e1) if np.linalg.norm(e1) > 1e-3 else unit(np.cross(n, [1.0, 0, 0]))
+    e2 = unit(np.cross(n, e1))
+    w_, h_ = R["size"]
+    rows = [(-h_ / 2 + h_ * k / max(1, R["passes"] - 1)) if R["passes"] > 1 else 0.0 for k in range(R["passes"])]
+    press = -n * R["press"]
+    strokes = 0
+    for k, off in enumerate(rows):
+        a = c0 + e2 * off - e1 * (w_ / 2) * (1 if k % 2 == 0 else -1) + press
+        b = c0 + e2 * off + e1 * (w_ / 2) * (1 if k % 2 == 0 else -1) + press
+        obs = yield from line_moves(ctx, obs, arm, [a, b], rot, "wipe")
+        _check_drop(ctx, obs, arm, was, "wipe")
+        cur, _ = tcp_now(ctx, obs, arm)
+        if float(np.linalg.norm(cur - b)) > cfg.contact_tol_m:
+            raise SkillFailure("blocked", f"wipe: stroke {k + 1} stopped {np.linalg.norm(cur - b) * 100:.1f} cm short",
+                               strokes_done=strokes)
+        strokes += 1
+    obs = yield from line_moves(ctx, obs, arm, [c0], rot, "wipe")             # 回到起点（离开压下的深度）
+    return {"strokes_done": strokes}, obs
+
+
+def atom_give(ctx, R, job, obs):
+    """递给人：拿着东西伸到 point（保持姿态），然后等对方抓住：手被拉离指令位置超过 give_pull_m，或夹爪开合明显变了，
+    就松手、往回退；等到 timeout_s 没人接 = not_taken（东西还在手里）。"""
+    cfg, arm = ctx.cfg, R["arm"]
+    res, obs = yield from atom_reach(ctx, R["reach"], job, obs)
+    target, rot = tcp_now(ctx, obs, arm)
+    g0 = grip_value(ctx, obs, arm)
+    waited, taken = 0.0, None
+    while waited < R["timeout_s"]:
+        obs = yield set_grip(ctx, obs, arm, ctx.issued_grippers(obs)[ARMS.index(arm)], ramp_s=0.05,
+                             hold_s=cfg.give_poll_s)
+        waited += cfg.give_poll_s
+        cur, _ = tcp_now(ctx, obs, arm)
+        pulled = float(np.linalg.norm(cur - target))
+        dg = abs(grip_value(ctx, obs, arm) - g0)
+        if pulled > cfg.give_pull_m or dg > cfg.give_grip_change or not holding(ctx, obs, arm):
+            taken = {"pulled_m": round(pulled, 3), "grip_change": round(dg, 3)}
+            break
+    if taken is None:
+        raise SkillFailure("not_taken", f"give: nobody took the object within {R['timeout_s']:.0f} s (still holding it)",
+                           waited_s=round(waited, 1))
+    obs = yield set_grip(ctx, obs, arm, cfg.gripper_open)
+    back, rot2 = tcp_now(ctx, obs, arm)
+    try:
+        obs = yield from line_moves(ctx, obs, arm, [back - rot2[:, 2] * cfg.retreat_m], rot2, "give: back off")
+    except SkillFailure:
+        pass
+    return {"handed_over": True, "waited_s": round(waited, 1), **taken}, obs
+
+
+def atom_set_posture(ctx, R, job, obs):
+    """身体高度 / 前倾（G2：body 关节 1–3 绕 y 轴，像踝 / 膝 / 髋）：关节 1 = −a、2 = 2a、3 = −a + 前倾，腰高约
+    0.144 + 0.74·cos a（缺省 a = 0.85 约 0.63 m，最低约 0.51 m，站直约 0.88 m）；关节 4、5（侧倾、转腰）不变。"""
+    cfg = ctx.cfg
+    body = list(ctx.body_now(obs))
+    a0 = cfg.posture_normal_a
+    h = cfg.posture_hip_base_m + cfg.posture_leg_m * math.cos(a0) + R["height_delta"]
+    c = (h - cfg.posture_hip_base_m) / cfg.posture_leg_m
+    if not -1.0 <= c <= 1.0:
+        raise SkillFailure("out_of_range", "set_posture: that height is outside the body's range")
+    a = math.acos(c)
+    lim = ctx.body_limits()
+    target = [-a, 2 * a, -a + R["lean"]] + body[3:5]
+    for j, (v, (lo, hi)) in enumerate(zip(target[:3], lim[:3])):
+        if not lo - 1e-6 <= v <= hi + 1e-6:
+            raise SkillFailure("out_of_range", f"set_posture: body joint {j + 1} would be {v:.2f} rad, outside "
+                               f"[{lo:.2f}, {hi:.2f}] (too low / too high / leaning too far)")
+    dq = max(abs(x - y) for x, y in zip(target, body))
+    obs = yield ctx.body_chunk(obs, target, max(cfg.min_move_s, dq / cfg.posture_speed_rad_s))
+    now = list(getattr(ctx, "body_measured", ctx.body_now)(obs))
+    err = max(abs(x - y) for x, y in zip(now[:3], target[:3]))
+    if err > cfg.posture_tol_rad:
+        raise SkillFailure("blocked", f"set_posture: the body stopped {math.degrees(err):.0f} deg (joint) short of the "
+                           "commanded posture", joint_error_rad=round(err, 3))
+    return {"hip_height_m": round(cfg.posture_hip_base_m + cfg.posture_leg_m * math.cos(a), 3),
+            "lean_deg": round(math.degrees(R["lean"]), 1)}, obs
+
+
 GENERATORS: dict[str, Callable] = {
     "look_at": atom_look_at, "reach": atom_reach, "approach": atom_approach, "close_gripper": atom_close,
     "open_gripper": atom_open, "move_hand": atom_move_hand, "rotate_wrist": atom_rotate, "pull_arc": atom_pull_arc,
     "shake": atom_shake, "move_both_hands": atom_move_both, "retract": atom_retract, "push_base": atom_push_base,
-    "insert": atom_insert, "both_arms": atom_both_arms,
+    "insert": atom_insert, "both_arms": atom_both_arms, "set_gripper": atom_set_gripper, "push_arc": atom_pull_arc,
+    "wipe": atom_wipe, "give": atom_give, "set_posture": atom_set_posture,
 }
 
 
