@@ -27,7 +27,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from .geometry import UP, axis_angle, end_pose_for_tcp, rotation_angle, surface_normal, unit
-from .library import (ARMS, GRASP_YAWS, SkillFailure, _approach_vec, _arm, _clean, _clip, _DepthCam, _holding_arm, _num,
+from .library import (ARMS, SkillFailure, _approach_vec, _arm, _clean, _clip, _DepthCam, _holding_arm, _num,
                       _signed_angle, _wrap, check_arrival, compile_move, door_geometry, flip180, grasp_rotation,
                       grip_value, line_moves, public, resolve_point, rows_chunks, set_grip, tcp_now)
 
@@ -321,18 +321,39 @@ def _follower_poses(pre, rk, followers):
     return out
 
 
-def _reach_rotations(R):
-    rot = R["rot"]
-    if R["yaw_given"]:
-        return [(0.0, rot)]
-    if R["z"][2] < -0.7:                                          # 从上往下：几个绕竖直轴的两指朝向（同参考解）
-        return [(y, axis_angle(R["z"], math.radians(y)) @ rot) for y in GRASP_YAWS]
-    return [(0.0, rot), (180.0, flip180(rot))]
+def _reach_rotations(cfg, R, step_deg=None):
+    """候选姿态 = 绕接近方向转（规则 2：只在模型给的点 / 方向附近展开，所有模型相同，写在技能说明里）。
+    从上往下且模型没给两指朝向：0–165°、每 cand_yaw_step_deg 一个（平行夹爪转 180° 是同一个抓法）；
+    其余（给了朝向、或侧向接近：两指横 / 竖是模型选的）：只在 ±cand_yaw_span_deg 内转，再加 180° 翻转。"""
+    rot, z = R["rot"], R["z"]
+    step = step_deg or cfg.cand_yaw_step_deg
+    if R["z"][2] < -0.7 and not R["yaw_given"]:
+        angs = [k * step for k in range(int(round(180.0 / step)))]
+        out = [(a, axis_angle(z, math.radians(a)) @ rot) for a in angs]
+    else:
+        span = cfg.cand_yaw_span_deg
+        angs = [0.0] + [s * k * step for k in range(1, int(span // step) + 1) for s in (1, -1)]
+        out = [(a, axis_angle(z, math.radians(a)) @ rot) for a in angs]
+        out += [(a + 180.0, flip180(r)) for a, r in out]
+    return out
+
+
+def _offsets(cfg, z):
+    """接近方向的垂直平面里 ±1、±2 cm 的偏移（规则 2）。"""
+    e1 = np.cross(z, UP)
+    e1 = unit(e1) if np.linalg.norm(e1) > 1e-3 else np.array([0.0, 1.0, 0.0])
+    e2 = unit(np.cross(z, e1))
+    out = []
+    for d in cfg.cand_offsets_m:
+        for e in (e1, -e1, e2, -e2):
+            out.append(e * d)
+    return out
 
 
 def plan_reach_group(ctx, obs, R, followers):
-    """reach + 跟随动作整串联合规划。返回 {"rot", "yaw", "entry", "via_rows", "follower_rows": [...], "tier", "cost",
-    "poses"}；都不行抛 ik_unreachable（说明是第几段走不通）。"""
+    """reach + 跟随动作整串联合规划。候选按顺序试：模型给的点 × 绕接近方向的转角（先严格、再放宽进入时的下探门限）→
+    都不行才在点附近 ±1–2 cm 偏移（少几个转角、少一些初值）。返回 {"rot", "yaw", "offset", "entry", "via_rows",
+    "follower_rows", "tier", "cost", "poses", "pre"}；都不行抛 ik_unreachable（不说该怎么改，规则 3）。"""
     from .planner import PlanError
     cfg, arm = ctx.cfg, R["arm"]
     pl = ctx.planner(obs, arm)
@@ -341,44 +362,49 @@ def plan_reach_group(ctx, obs, R, followers):
         pl.elbow_min_y = min(pl.elbow_min_y, cfg.door_elbow_min_y)
     home = ctx.q14(obs)
     cur_tcp, cur_rot = tcp_now(ctx, obs, arm)
-    best, errs = None, []
-    for tier in ("strict", "relaxed"):
-        for yaw, rk in _reach_rotations(R):
-            pre = np.asarray(R["pre"], float)
-            fp = _follower_poses(pre, rk, followers)
-            poses = [(pre, rk)] + fp
-            via = None
-            if rk[2, 2] < -0.7:                                    # 手指朝下：预抓取上方再留一段，进入时手从上面来
-                via = pre + UP * cfg.via_above_m
-                poses = [(via, rk)] + poses
-            k0 = 1 if via is not None else 0
-            anchor = k0
-            for j, (kind, _) in enumerate(followers):
-                if kind == "approach":
-                    anchor = k0 + 1 + j
-                    break
-            lowest = min(p[2] for p, _ in poses)
-            floor_z = None if tier == "strict" else lowest + cfg.entry_floor_above_m
-            try:
-                plan = pl.plan_poses(poses, anchor, home, arm, cur_tcp, cur_rot,
-                                     lift_to_z=(via if via is not None else pre)[2], n=cfg.plan_seeds, floor_z=floor_z)
-            except PlanError as e:
-                errs.append(f"{tier} yaw {yaw:.0f}: {e}"[:120])
-                continue
-            if best is None or plan["cost"] < best["cost"]:
-                segs = plan["segments"]
-                best = {"rot": rk, "yaw": yaw, "entry": plan["entry"], "via_rows": segs[0] if via is not None else [],
-                        "follower_rows": segs[k0:], "tier": tier, "cost": plan["cost"],
-                        "poses": fp}
-        if best is not None:
-            break
-    if best is None:
-        P = R["contact"]
-        raise SkillFailure("ik_unreachable", f"reach: no collision-free arm configuration of the {arm} arm reaches "
-                           f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and can carry out the following "
-                           f"{' / '.join(k for k, _ in followers) or 'moves'} from there (stand closer, use the other "
-                           "arm or choose another approach)", tried=errs[:4])
-    return best
+    errs = []
+
+    def attempt(off, yaw, rk, tier, seeds):
+        pre = np.asarray(R["pre"], float) + off
+        fp = _follower_poses(pre, rk, followers)
+        poses = [(pre, rk)] + fp
+        via = None
+        if rk[2, 2] < -0.7:                                        # 手指朝下：预抓取上方再留一段，进入时手从上面来
+            via = pre + UP * cfg.via_above_m
+            poses = [(via, rk)] + poses
+        k0 = 1 if via is not None else 0
+        anchor = k0
+        for j, (kind, _) in enumerate(followers):
+            if kind == "approach":
+                anchor = k0 + 1 + j
+                break
+        lowest = min(p[2] for p, _ in poses)
+        floor_z = None if tier == "strict" else lowest + cfg.entry_floor_above_m
+        try:
+            plan = pl.plan_poses(poses, anchor, home, arm, cur_tcp, cur_rot,
+                                 lift_to_z=(via if via is not None else pre)[2], n=seeds, floor_z=floor_z)
+        except PlanError as e:
+            errs.append(f"{tier} yaw {yaw:.0f} off {np.linalg.norm(off) * 100:.0f}cm: {e}"[:120])
+            return None
+        segs = plan["segments"]
+        return {"rot": rk, "yaw": yaw, "offset": off, "entry": plan["entry"],
+                "via_rows": segs[0] if via is not None else [], "follower_rows": segs[k0:], "tier": tier,
+                "cost": plan["cost"], "poses": fp, "pre": pre}
+
+    zero = np.zeros(3)
+    for tier in ("strict", "relaxed"):                             # 1. 模型给的点本身
+        found = [p for p in (attempt(zero, y, rk, tier, cfg.plan_seeds) for y, rk in _reach_rotations(cfg, R)) if p]
+        if found:
+            return min(found, key=lambda p: p["cost"])
+    for off in _offsets(cfg, R["z"]):                              # 2. 点附近 ±1–2 cm
+        found = [p for p in (attempt(off, y, rk, "relaxed", cfg.cand_offset_seeds)
+                             for y, rk in _reach_rotations(cfg, R, cfg.cand_offset_yaw_step_deg)) if p]
+        if found:
+            return min(found, key=lambda p: p["cost"])
+    P = R["contact"]
+    raise SkillFailure("ik_unreachable", f"reach: no collision-free configuration of the {arm} arm reaches "
+                       f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and then carries out the following "
+                       f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4])
 
 
 def _virtual_followers(R):
@@ -402,7 +428,7 @@ def atom_reach(ctx, R, job, obs):
     followers = job.followers_of(R)
     if getattr(ctx, "planner", None) is not None:
         plan = plan_reach_group(ctx, obs, R, followers or _virtual_followers(R))
-        rot = plan["rot"]
+        rot, pre = plan["rot"], plan["pre"]
         for ch in rows_chunks(ctx, obs, arm, plan["entry"], cfg.joint_row_s, grip):
             obs = yield ch
         if plan["via_rows"]:
@@ -411,15 +437,18 @@ def atom_reach(ctx, R, job, obs):
         if followers:
             job.plans[id(R)] = plan
         info = {"plan": {"tier": plan["tier"], "entry_max_dq": round(float(plan["cost"]), 2),
-                         "jointly_planned": [k for k, _ in followers]}}
+                         "jointly_planned": [k for k, _ in followers],
+                         "candidate_offset_cm": round(float(np.linalg.norm(plan["offset"])) * 100, 1),
+                         "candidate_rotation_deg": plan["yaw"]}}
     else:
-        ch, rot = compile_move(ctx, obs, arm, R["pre"], R["rot"], grip=grip, what="reach")
+        pre = np.asarray(R["pre"], float)
+        ch, rot = compile_move(ctx, obs, arm, pre, R["rot"], grip=grip, what="reach")
         obs = yield ch
         info = {}
-    check_arrival(ctx, obs, arm, R["pre"], rot, "reach", tol_m=cfg.track_tol_m * 1.5)
+    check_arrival(ctx, obs, arm, pre, rot, "reach", tol_m=cfg.track_tol_m * 1.5)
     R["rot_used"] = rot
     mem = _memory(ctx)
-    mem[arm] = {"contact": np.asarray(R["contact"]), "z": rot[:, 2].copy(), "standoff": R["standoff"],
+    mem[arm] = {"contact": np.asarray(pre) + rot[:, 2] * R["standoff"], "z": rot[:, 2].copy(), "standoff": R["standoff"],
                 "surface": R["surface"], "base_pose": _pose(ctx)}
     mem["last_arm"] = arm
     out = dict(info)

@@ -38,6 +38,7 @@ sys.path.insert(0, str(CODE))
 
 from skills import atoms as A  # noqa: E402
 from skills import library as L  # noqa: E402
+from skills import truth_guard  # noqa: E402
 from skills.geometry import Camera, DepthImage  # noqa: E402
 from skills.instructions import SKILL_INSTRUCTIONS, skills_context  # noqa: E402
 
@@ -504,6 +505,7 @@ def _patch():
         from skills.oracle import GtProvider
         gt = GtProvider.from_env(nav)
     STATE = SkillState(_load_cfg(a2a_cfg), calib, nav, gt)
+    truth_guard.install()
 
     from agent2act.adapters.motion import base as basemod
     from agent2act.adapters.planners import responses
@@ -590,7 +592,8 @@ def _patch():
         jid = STATE.n_jobs
         name = "+".join(n for n, _ in steps)
         try:
-            job = A.SequenceJob(ctx, observation, steps, gt_used)
+            with truth_guard.active():                     # 规则 1：技能解析参数 / 执行时不能读真值
+                job = A.SequenceJob(ctx, observation, steps, gt_used)
         except L.SkillFailure as f:
             job = A.failed_job(ctx, steps, f, gt_used)
         job.jid = jid
@@ -651,7 +654,8 @@ def _patch():
             if job.t0 is None:
                 job.t0 = time.time()
             try:
-                ch = job.next_chunk(obs)
+                with truth_guard.active():
+                    ch = job.next_chunk(obs)
             except Exception as e:                       # 技能代码出错：按失败收尾，不拖垮回合
                 job.fail_now(L.SkillFailure("blocked", f"skill error: {type(e).__name__}: {e}"))
                 ch = None

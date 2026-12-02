@@ -96,6 +96,12 @@ class SkillConfig:
     lift_row_s: float = 0.5            # 拿着东西抬起时更慢（12-01 K02 L0/L1 抬起时橘子滑脱）
     entry_floor_above_m: float = 0.06  # 进入抓取时关节插值途中，手至少比抓取点高多少（再往上的小下探不算）
     grasp_hold_s: float = 1.0          # 合爪后再保持多久才抬
+    # 规则 2：候选只在模型给的点 / 方向附近展开（写进技能说明，所有模型相同）。敏感性检查：点偏 5 cm 必须失败
+    cand_yaw_step_deg: float = 15.0    # 从上往下、没给两指朝向：0–165° 每 15°
+    cand_yaw_span_deg: float = 30.0    # 给了朝向或侧向接近：只在 ±30° 内
+    cand_offsets_m: tuple = (0.01, 0.02)   # 模型给的点本身都解不出时，垂直接近方向的平面里再试 ±1、±2 cm
+    cand_offset_seeds: int = 20
+    cand_offset_yaw_step_deg: float = 30.0
 
     @classmethod
     def from_dict(cls, d: Optional[dict]) -> "SkillConfig":
@@ -300,7 +306,6 @@ def rows_chunks(ctx, obs, arm, rows, seconds_per_row, grip=None):
     return ctx.rows_chunks(obs, arm, rows, seconds_per_row, grip)
 
 
-GRASP_YAWS = (0.0, 90.0, 45.0, -45.0)      # 模型没给 finger_yaw_deg 时依次试的两指朝向（同参考解 orange_ik.YAWS）
 
 
 def line_moves(ctx, obs, arm, pts, rot, what):

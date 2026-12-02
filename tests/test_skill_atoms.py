@@ -208,3 +208,100 @@ def test_single_reach_reserves_approach_and_lift():
                   planned=True)
     assert job.result["result"] == "executed", job.result
     assert job.steps[0]["plan"]["jointly_planned"] == []
+
+
+# ================================================================= 四条规则
+def test_rule1_skills_cannot_read_ground_truth(tmp_path, monkeypatch):
+    from skills import truth_guard as TG
+    TG.install()
+    f = tmp_path / "states.jsonl"
+    f.write_text("{}\n")
+    open(f).close()                                                    # 技能外：放行
+    with TG.active():
+        with pytest.raises(TG.TruthAccessError):
+            open(f)
+        tg = tmp_path / "targets.json"
+        tg.write_text("{}")
+        monkeypatch.setenv("BMK_TARGET_FILE", str(tg))
+        with pytest.raises(TG.TruthAccessError):
+            open(tg)
+        monkeypatch.setattr(TG, "ALLOWED_CALLERS", ("tests/test_skill_atoms.py",))   # 导航定位那样的白名单调用方
+        open(tg).close()
+    from skills.oracle import GtProvider
+    gt = GtProvider({}, str(tg), str(tmp_path), set())
+    with TG.active():
+        with pytest.raises(TG.TruthAccessError):
+            gt.targets(wait_s=0)
+
+
+def test_rule1_static_no_truth_interfaces_in_skill_code():
+    import pathlib
+    root = pathlib.Path(__file__).resolve().parents[1] / "skills"
+    banned = ("get_object_pose", "get_object_size", "get_articulation_joint_info", "grasp_annotation", "states.jsonl",
+              "BMK_TARGET_FILE", "from .oracle", "import oracle", "GtProvider", "extra_checkers")
+    for name in ("atoms.py", "library.py", "planner.py", "geometry.py", "instructions.py"):
+        src = (root / name).read_text(encoding="utf-8")
+        for b in banned:
+            assert b not in src, f"{name} mentions {b}"
+
+
+def _planned_reach(x, P_z=0.763):
+    w = World()
+    ctx = PlannedCtx(w)
+    R = A.resolve_atom(ctx, w.obs(), "reach", {"arm": "right", "point": {"base": [x, 0.0, P_z]}, "approach": "top"}, [])
+    return ctx, w, R
+
+
+def test_rule2_candidates_only_near_the_given_point():
+    # 假逆解够到离 (0,0,1) 0.9 m；整串（进入点 / 预抓取 / 接触 / 抬起）离它最远约 sqrt(r² + 0.1²)
+    ctx, w, R = _planned_reach(0.8995)                                 # 差 0.5 cm 够不着：±1 cm 偏移能修正
+    plan = A.plan_reach_group(ctx, w.obs(), R, A._virtual_followers(R))
+    assert np.linalg.norm(plan["offset"]) == pytest.approx(0.01)
+    ctx, w, R = _planned_reach(0.95)                                   # 差 5 cm：不修正，失败
+    with pytest.raises(L.SkillFailure) as e:
+        A.plan_reach_group(ctx, w.obs(), R, A._virtual_followers(R))
+    assert e.value.reason == "ik_unreachable"
+    ctx, w, R = _planned_reach(0.80)                                   # 够得着：用模型给的点本身
+    plan = A.plan_reach_group(ctx, w.obs(), R, A._virtual_followers(R))
+    assert np.linalg.norm(plan["offset"]) == 0.0
+
+
+def test_rule2_rotation_candidates():
+    cfg = L.SkillConfig()
+    top = {"rot": L.grasp_rotation([0, 0, -1], [0.5, 0, 0.9]), "z": np.array([0, 0, -1.0]), "yaw_given": False}
+    assert len(A._reach_rotations(cfg, top)) == 12                    # 0–165°，每 15°
+    given = dict(top, yaw_given=True)
+    angs = sorted(a for a, _ in A._reach_rotations(cfg, given))
+    assert min(angs) == -30 and max(a for a in angs if a < 100) == 30  # 给了朝向：只在 ±30° 内（加 180° 翻转）
+
+
+def test_rule3_failures_do_not_say_how_to_fix():
+    w = World()
+    ctx = PlannedCtx(w)
+    job = run_seq(ctx, w, [("reach", {"arm": "right", "point": {"base": [1.4, 0.0, 0.8]}})], planned=True)
+    msg = job.result["message"].lower()
+    assert job.result["reason"] == "ik_unreachable"
+    for hint in ("closer", "instead", "try", "should", "other arm", "choose"):
+        assert hint not in msg, msg
+
+
+def test_rule4_pull_arc_does_not_report_door_angle_to_the_model():
+    w = door_world()
+    ctx = FakeCtx(w)
+    job = run_seq(ctx, w, _door_steps(w))
+    step = job.steps[3]
+    assert set(step) - {"skill", "result", "pull_steps", "radius_prior_source", "trace"} == set()
+    # trace（手绕估计转轴走过的角度）只进日志：启动器给模型的 skill_finished 里去掉 trace
+
+
+def test_sensitivity_noise_moves_gt_point_and_flips_direction():
+    from skills.oracle import GtProvider
+    gt = GtProvider({"task": "x"}, "", "", set(), noise="reach.point=0.05,pull_arc.direction=flip", seed=3)
+    args, used = gt._apply_noise("reach", {"point": {"base": [0.5, 0.0, 0.9]}, "approach": "top"}, ["reach.point"])
+    p = np.array(args["point"]["base"])
+    assert np.linalg.norm(p - [0.5, 0, 0.9]) == pytest.approx(0.05, abs=1e-4) and p[2] == pytest.approx(0.9)
+    assert "reach.point~0.05" in used
+    args, used = gt._apply_noise("pull_arc", {"direction": "left"}, ["pull_arc.direction"])
+    assert args["direction"] == "right"
+    args, used = gt._apply_noise("reach", {"point": {"base": [0.5, 0, 0.9]}}, [])   # 没换成真值的参数不加噪声
+    assert args["point"]["base"] == [0.5, 0, 0.9]

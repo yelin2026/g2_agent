@@ -28,7 +28,8 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "with close_gripper / open_gripper in between) lets the arm planner choose an arm configuration that can do "
         "the whole sequence; a sequence that cannot be done as a whole fails at step 1 and nothing moves. A reach "
         "given alone is planned so that approaching the point and lifting 10 cm afterwards stay possible.",
-        "Skills do not know where objects are: every target comes from you.",
+        "Skills do not know where objects are: every target comes from you. Failures say what went wrong, not how to "
+        "fix it, and no skill checks whether the task step succeeded.",
         "A <point> is either {\"camera\": \"head\" | \"hand_left\" | \"hand_right\", \"pixel\": [u, v]} — a pixel in "
         "that camera image exactly as attached to this request (u to the right, v down, origin at the top-left corner; "
         "image sizes are in context skills.image_sizes) — the skill reads the depth at that pixel and converts it to a "
@@ -48,7 +49,10 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "robot, \"normal\" = straight into the surface at the point (estimated from depth; use it for handles on "
         "doors and drawers), or a vector. Fingers close across the approach; \"horizontal\" from left/right, "
         "\"vertical\" from above/below; finger_yaw_deg rotates them about the approach (omitted: the skill tries a "
-        "few). Failures: ik_unreachable (stand closer, use the other arm, change the approach), blocked.",
+        "few). If the exact target cannot be reached, the skill only tries rotations about the approach direction "
+        "(every 15 deg from above when finger_yaw_deg is omitted, otherwise within ±30 deg) and positions within 2 cm "
+        "of the point; a point further off the intended part is not corrected. Failures: ik_unreachable (no arm "
+        "configuration reaches the target and then does the following moves), blocked, no_depth.",
         "  approach: {\"arm\", \"distance_m\"}  move straight along the gripper's approach direction; default = up to "
         "the reach target. Touching things at the end is normal. Failure: blocked (stopped well before the target).",
         "  close_gripper: {\"arm\"}  close and hold. Failure: closed_empty (nothing between the fingers).",
@@ -65,7 +69,7 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "arc: direction is the side the door swings toward as seen from the robot (a door hinged on its left edge "
         "swings open to the left; up for a flap hinged at the top). The skill estimates the hinge radius from depth "
         "and from how the handle actually moves, and stops at about target_deg without releasing. A drawer is pulled "
-        "with move_hand retreat instead. Failures: blocked or slipped (often a wrong direction), no_progress. It does "
+        "with move_hand retreat instead. Failures: blocked, slipped, no_progress, ik_unreachable. It does "
         "not report the door angle: check it in the images.",
         "  shake: {\"arm\", \"angle_deg\": 20, \"times\": 4, \"axis\": \"left\"}  rock a held object back and forth.",
         "  move_both_hands: {\"direction\", \"distance_m\"}  with one object held by both grippers, move both together.",
