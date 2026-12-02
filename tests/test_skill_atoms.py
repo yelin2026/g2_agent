@@ -8,6 +8,7 @@ import pytest
 from skills import atoms as A
 from skills import geometry as Gm
 from skills import library as L
+from skills.planner import ArmPlanner
 from tests.test_skills import (LIM, UP, FakeCtx, PlannedCtx, World, door_world, execute, execute_planned, fake_elbow,
                                fake_ik)
 
@@ -305,3 +306,22 @@ def test_sensitivity_noise_moves_gt_point_and_flips_direction():
     assert args["direction"] == "right"
     args, used = gt._apply_noise("reach", {"point": {"base": [0.5, 0, 0.9]}}, [])   # 没换成真值的参数不加噪声
     assert args["point"]["base"] == [0.5, 0, 0.9]
+
+
+def test_reach_falls_back_to_straight_moves_only_when_every_pose_is_reachable():
+    w = World()
+    ctx = PlannedCtx(w)
+    # 规划器约束全部不满足（肘部永远内收），但每个位姿都有逆解：退回直线移动，结果里标出来
+    ctx.planner = lambda obs, arm: ArmPlanner(fake_ik, lambda q, side: 0.0, LIM, ctx.cfg.tcp_offset)
+    w.rot["right"] = L.grasp_rotation([0, 0, -1], [0.55, -0.1, 0.9])
+    job = run_seq(ctx, w, [("reach", {"arm": "right", "point": {"base": [0.55, -0.1, 0.9]}, "approach": "top"})],
+                  planned=True)
+    assert job.result["result"] == "executed", job.result
+    assert job.steps[0]["plan"]["tier"] == "cartesian_fallback"
+
+
+def test_retract_reports_blocked_free_arm():
+    w = World()
+    ctx = PlannedCtx(w)
+    job = run_seq(ctx, w, [("retract", {"arm": "left"})], planned=True)   # 假仿真不动关节：没收回来
+    assert job.result["reason"] == "blocked"

@@ -95,6 +95,9 @@ class SkillConfig:
     cart_row_s: float = 0.35           # 直线反解点（2 cm / 6°）之间的时间
     lift_row_s: float = 0.5            # 拿着东西抬起时更慢（12-01 K02 L0/L1 抬起时橘子滑脱）
     entry_floor_above_m: float = 0.06  # 进入抓取时关节插值途中，手至少比抓取点高多少（再往上的小下探不算）
+    entry_floor_side_below_m: float = 0.06   # 侧向接近（门把手）放宽时，进入途中手可以比最低位姿低多少（12-02 K01 5/5 卡在这里）
+    retract_lift_m: float = 0.05       # 空手收回前先竖直抬多少
+    retract_tol_rad: float = 0.25      # 收回后关节离收回姿态超过这么多 = 被挡（没收回来）
     grasp_hold_s: float = 1.0          # 合爪后再保持多久才抬
     # 规则 2：候选只在模型给的点 / 方向附近展开（写进技能说明，所有模型相同）。敏感性检查：点偏 5 cm 必须失败
     cand_yaw_step_deg: float = 15.0    # 从上往下、没给两指朝向：0–165° 每 15°

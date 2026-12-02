@@ -226,7 +226,7 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
             raise SkillFailure("invalid_args", "fingers must be horizontal or vertical")
         rot = grasp_rotation(z, P, _num(args.get("finger_yaw_deg", 0.0), "finger_yaw_deg"), fingers)
         standoff = _range(_num(args.get("standoff_m", cfg.pregrasp_m), "standoff_m"), 0.02, 0.40, "standoff_m")
-        ins = _range(_num(args.get("insert_m", cfg.grasp_insert_m), "insert_m"), -0.05, 0.08, "insert_m")
+        ins = _range(_num(args.get("insert_m", cfg.grasp_insert_m), "insert_m"), -0.30, 0.08, "insert_m")
         contact = P + z * ins
         return {"arm": arm, "p": P, "z": z, "rot": rot, "contact": contact, "pre": contact - z * standoff,
                 "standoff": standoff, "insert": ins, "yaw_given": "finger_yaw_deg" in args, "surface": surf,
@@ -379,7 +379,12 @@ def plan_reach_group(ctx, obs, R, followers):
                 anchor = k0 + 1 + j
                 break
         lowest = min(p[2] for p, _ in poses)
-        floor_z = None if tier == "strict" else lowest + cfg.entry_floor_above_m
+        if tier == "strict":
+            floor_z = None
+        elif rk[2, 2] < -0.7:                                      # 从上往下：手不低于抓取点上方 6 cm
+            floor_z = lowest + cfg.entry_floor_above_m
+        else:                                                      # 侧向（门把手）：进入时手会略低于把手高度，放到下方 6 cm
+            floor_z = lowest - cfg.entry_floor_side_below_m
         try:
             plan = pl.plan_poses(poses, anchor, home, arm, cur_tcp, cur_rot,
                                  lift_to_z=(via if via is not None else pre)[2], n=seeds, floor_z=floor_z)
@@ -407,6 +412,37 @@ def plan_reach_group(ctx, obs, R, followers):
                        f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4])
 
 
+def _group_reachable(ctx, obs, R, followers) -> bool:
+    """不管约束，整串每个位姿是不是都有逆解（任一候选转角）。"""
+    pl = ctx.planner(obs, R["arm"])
+    home = ctx.q14(obs)
+    s = pl.sl(R["arm"])
+    seeds = [list(home)]
+    for _ in range(10):
+        q = list(home)
+        q[s] = [pl.rng.uniform(lo + 0.05, hi - 0.05) for lo, hi in pl.limits[s]]
+        seeds.append(q)
+    for _, rk in _reach_rotations(ctx.cfg, R):
+        pre = np.asarray(R["pre"], float)
+        ok = True
+        for p, r in [(pre, rk)] + _follower_poses(pre, rk, followers):
+            pose = end_pose_for_tcp(p, r, ctx.cfg.tcp_offset[R["arm"]])
+            if not any(_ik_ok(pl, pose, sd, R["arm"]) for sd in seeds):
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+def _ik_ok(pl, pose, seed, side) -> bool:
+    try:
+        pl.ik(pose, list(seed), side)
+        return True
+    except Exception:
+        return False
+
+
 def _virtual_followers(R):
     """reach 单独给时为常见后续预留可行性：贴近到目标点（+ 空手时抬起 10 cm）。"""
     out = [("approach", {"distance": R["standoff"]})]
@@ -426,8 +462,18 @@ def atom_reach(ctx, R, job, obs):
     cfg, arm = ctx.cfg, R["arm"]
     grip = None if R["holding"] else cfg.gripper_open
     followers = job.followers_of(R)
+    plan, fallback_reason = None, None
     if getattr(ctx, "planner", None) is not None:
-        plan = plan_reach_group(ctx, obs, R, followers or _virtual_followers(R))
+        try:
+            plan = plan_reach_group(ctx, obs, R, followers or _virtual_followers(R))
+        except SkillFailure as f:
+            # 联合规划找不到满足约束（肘部朝外、进入不下探）的整串：只有每个位姿本身都有逆解时，才退回逐段末端直线移动
+            # （同旧版开门，12-01 K01 L1–L3 靠这条路成功），后面的动作各自从当时的姿态规划；结果里标出来。
+            # 有位姿根本够不着 → 照样 ik_unreachable、一步都不执行
+            if not _group_reachable(ctx, obs, R, followers or _virtual_followers(R)):
+                raise
+            fallback_reason = f.message
+    if plan is not None:
         rot, pre = plan["rot"], plan["pre"]
         for ch in rows_chunks(ctx, obs, arm, plan["entry"], cfg.joint_row_s, grip):
             obs = yield ch
@@ -444,7 +490,8 @@ def atom_reach(ctx, R, job, obs):
         pre = np.asarray(R["pre"], float)
         ch, rot = compile_move(ctx, obs, arm, pre, R["rot"], grip=grip, what="reach")
         obs = yield ch
-        info = {}
+        info = {"plan": {"tier": "cartesian_fallback", "joint_plan_failure": fallback_reason}} \
+            if fallback_reason else {}
     check_arrival(ctx, obs, arm, pre, rot, "reach", tol_m=cfg.track_tol_m * 1.5)
     R["rot_used"] = rot
     mem = _memory(ctx)
@@ -683,8 +730,25 @@ def atom_retract(ctx, R, job, obs):
         pts = ([np.array([cur[0], cur[1], carry[2]])] if cur[2] < carry[2] - 0.02 else []) + [carry]
         obs = yield from line_moves(ctx, obs, a, pts, rot, "carry pose")
         _check_drop(ctx, obs, a, True, "retract")
+    for a in free:                                                 # 空手的先竖直抬 5 cm，免得关节插值回收时扫到台面 / 柜子
+        cur, rot = tcp_now(ctx, obs, a)
+        try:
+            ch, _ = compile_move(ctx, obs, a, cur + UP * cfg.retract_lift_m, rot, allow_flip=False, what="retract lift")
+            obs = yield ch
+        except SkillFailure:
+            pass
     if free:
         obs = yield ctx.joint_chunk(obs, {a: cfg.retract_joints[a] for a in free}, cfg.retract_s)
+        q14 = getattr(ctx, "q14", None)
+        if q14 is not None:                                        # 到没到（12-02 K02 L0：左臂回收时顶在微波炉上没收回来）
+            q = q14(obs)
+            n = len(cfg.retract_joints["left"])
+            for a in free:
+                qa = q[:n] if a == "left" else q[n:2 * n]
+                err = max(abs(x - y) for x, y in zip(qa, cfg.retract_joints[a]))
+                if err > cfg.retract_tol_rad:
+                    raise SkillFailure("blocked", f"retract: the {a} arm stopped {math.degrees(err):.0f} deg (joint) short "
+                                       "of its retracted pose", joint_error_rad=round(err, 3))
     return ({"carry": held} if held else {}), obs
 
 
