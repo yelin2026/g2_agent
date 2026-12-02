@@ -1,28 +1,25 @@
 """A 轨（技能轨，主榜）的 Agent2Act 启动器：照常起 genie_sim 自带的 Agent2Act（scripts/serve_llm.py），在本进程里打补丁，
 genie_sim 和 Agent2Act 的源码都不改（同 tools/nav/a2a_nav_serve.py、tools/kosmo/a2a_oracle_serve.py 的做法）。
 
-模型拿到的接口 = 带参数、会失败的技能（skills/library.py）。motion 决策里唯一的 waypoint 写成 {"<技能名>": {参数}}：
-  {"navigate_to": <目标>}                                                   导航（tools/nav/a2a_nav_serve.py，原样复用）
-  {"look_at": {"point": <点>} | {"yaw_deg": 度}}                            转腰看向
-  {"grasp": {"arm", "point", "approach", "finger_yaw_deg", "fingers", "insert_m"}}
-  {"place": {"arm", "point", "release_height_m"}}
-  {"open_articulated": {"arm", "handle", "direction", "target_deg", "pull_m"}}
-  {"push_cart": {"goal": <navigate_to 的目标写法>}}
-  {"release": {"arm"}}  {"retract": {"arm"}}
+模型拿到的接口 = 原子操作（skills/atoms.py；2026-12-02 起技能 = 原子操作，任务 = 原子操作的组合）。motion 决策的每个
+waypoint 正好一个 {"<原子操作>": {参数}}，几个 waypoint = 一串，按顺序执行、哪一步失败就停：
+  navigate_to（单独一次决策，tools/nav/a2a_nav_serve.py 原样复用）、look_at、reach、approach、close_gripper、open_gripper、
+  move_hand、rotate_wrist、pull_arc、shake、move_both_hands、retract、push_base（参数见 skills/atoms.py、skills/instructions.py）
   <点> = {"camera": "head" | "hand_left" | "hand_right", "pixel": [u, v]}（模型看到的那张图上的像素）或 {"base": [x, y, z]}
+reach 和紧跟其后同一只手的 approach / move_hand / rotate_wrist 整串联合规划（skills/planner.py plan_poses）。
 技能执行期间不调模型；结束后 recent_events 里加一条 skill_finished（executed / failed + 原因），模型据此继续。
 
 A 轨严格模式（SKILL_STRICT=1，缺省）：不接受模型直接给末端位姿 / 腰角 / 夹爪（那是 B 轨）；base_move 缺省允许（SKILL_ALLOW_BASE_MOVE=0 关）。
 
 环境变量：
   SKILL_CONFIG     技能参数（缺省 configs/skills/g2crsb90d.json）
-  SKILL_LOG        每次调用一行的 jsonl（调用、解析后的参数、结果、耗时、动作块数）；报告的“技能调用次数 / 失败次数”从这里算
+  SKILL_LOG        jsonl：issued（一串的参数 / 解析结果）、每个原子操作一条 finished、sequence_finished；报告的技能统计从这里算
   SKILL_STRICT     1（缺省）A 轨严格模式；0 技能和末端位姿混用（调试）
   SKILL_ALLOW_BASE_MOVE 1（缺省）
-  SKILL_MAX_CALLS  每回合技能调用上限（缺省不限；到了之后再调用技能被拒，模型只能结束）
-  SKILL_GT         诊断层 D2：逗号分隔要换成真值的参数，如 open_articulated.handle,open_articulated.direction,navigate_to.goal,
-                   grasp.point,place.point,feedback（见 skills/oracle.py）；需要 SKILL_TASK + SKILL_MANIFEST + BMK_TARGET_FILE
-  SKILL_ALLOW_GT_ARGS 1：参数里写 {"gt": true} 的技能全部参数取真值（只给参考解脚本 configs/agent2act/*_skill_ref_*.json 用）
+  SKILL_MAX_CALLS  每回合技能决策上限（一串算一次；A 轨回合脚本缺省 30；到了之后再调用技能被拒，并写 POLICY_DONE_FILE 结束回合）
+  SKILL_GT         诊断层 D2：逗号分隔要换成真值的参数，如 reach.point,reach.approach,pull_arc.direction,navigate_to.goal,
+                   feedback（见 skills/oracle.py）；需要 SKILL_TASK + SKILL_MANIFEST + BMK_TARGET_FILE
+  SKILL_ALLOW_GT_ARGS 1：参数里写 {"gt": true} 的原子操作全部参数取真值（只给参考解脚本 configs/agent2act/*_skill_ref_*.json 用）
   其余导航相关变量同 tools/nav/a2a_nav_serve.py（NAV_MAP、NAV_PLACES、BMK_TARGET_FILE、POLICY_DONE_FILE、NAV_FAST_FILE…）
 
   cd /workspace/source/agent2act && PYTHONPATH=src python3.12 $CODE/tools/skills/a2a_skill_serve.py --config ... --port ...
@@ -39,6 +36,7 @@ from pathlib import Path
 CODE = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(CODE))
 
+from skills import atoms as A  # noqa: E402
 from skills import library as L  # noqa: E402
 from skills.geometry import Camera, DepthImage  # noqa: E402
 from skills.instructions import SKILL_INSTRUCTIONS, skills_context  # noqa: E402
@@ -48,7 +46,7 @@ STRICT = os.environ.get("SKILL_STRICT", "1") != "0"
 ALLOW_BASE_MOVE = os.environ.get("SKILL_ALLOW_BASE_MOVE", "1") != "0"
 MAX_CALLS = int(os.environ.get("SKILL_MAX_CALLS", "0") or 0)
 ALLOW_GT_ARGS = os.environ.get("SKILL_ALLOW_GT_ARGS", "0") == "1"
-SKILL_KEYS = set(L.SKILLS)
+SKILL_KEYS = set(A.ATOMS)
 
 
 def _log(**kw):
@@ -112,17 +110,65 @@ class SkillState:
         self.failures = 0
         self.last = None
         self.t_issue = None
+        self.mem = {}           # 原子操作跨决策的记忆（reach 看到的门面 / 目标点；skills/atoms.py）
 
 
 STATE: SkillState = None
 
+# 手臂技能执行时守住底盘：ActionChunk.base 缺省为空 = 不发底盘指令，底盘不受控，手臂一动就被带着转
+# （12-01 K02 L1 下抓途中底盘转了 -13°、L4 漂了 24°，手按出发时的底座系落到离橘子 18–24 cm 的台面上，合爪抓空）。
+# 每块都带 POSE_DELTA（相对块开始时的底盘位姿），把底盘拉回技能开始时的位姿；定位同导航（机器人自身位姿，不是场景真值）。
+BASE_HOLD = os.environ.get("SKILL_BASE_HOLD", "1") == "1"
+BASE_HOLD_MAX_M = float(os.environ.get("SKILL_BASE_HOLD_MAX_M", "0.03"))
+BASE_HOLD_MAX_DEG = float(os.environ.get("SKILL_BASE_HOLD_MAX_DEG", "3.0"))
+
+
+def _wrap(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def _hold_base(job, ch):
+    if not BASE_HOLD or "push_base" in job.name.split("+") or ch.base:
+        return
+    try:
+        cur = job.ctx.pose_world()
+    except Exception:
+        cur = None
+    if cur is None:
+        ch.base = [[0.0, 0.0, 0.0] for _ in range(ch.steps)]
+        return
+    if getattr(job, "base_anchor", None) is None:
+        job.base_anchor = tuple(cur)
+    if getattr(job, "base_drift", None) is None:
+        job.base_drift = (0.0, 0.0)
+    ax, ay, ayaw = job.base_anchor
+    dxw, dyw = ax - cur[0], ay - cur[1]
+    c, s = math.cos(cur[2]), math.sin(cur[2])
+    dx, dy = c * dxw + s * dyw, -s * dxw + c * dyw              # 世界 → 当前底座系
+    dyaw = _wrap(ayaw - cur[2])
+    d = math.hypot(dx, dy)
+    job.base_drift = (max(job.base_drift[0], d), max(job.base_drift[1], abs(math.degrees(dyaw))))
+    if d < 0.004 and abs(dyaw) < math.radians(0.3):
+        dx = dy = dyaw = 0.0
+    if d > BASE_HOLD_MAX_M:
+        dx, dy = dx * BASE_HOLD_MAX_M / d, dy * BASE_HOLD_MAX_M / d
+    lim = math.radians(BASE_HOLD_MAX_DEG)
+    dyaw = max(-lim, min(lim, dyaw))
+    ch.base = [[dx, dy, dyaw] for _ in range(ch.steps)]
+
+
+def _drift_summary(job):
+    dr = getattr(job, "base_drift", None)
+    return {"base_drift_max": {"m": round(dr[0], 3), "deg": round(dr[1], 1)}} if dr else {}
+
 
 class A2ACtx:
-    """skills/library.py 要的动作接口，落到 Agent2Act 的执行器（BaseMotionExecutor → urdf_joint）上。"""
+    """skills/atoms.py、skills/library.py 要的动作接口，落到 Agent2Act 的执行器（BaseMotionExecutor → urdf_joint）上。"""
 
     def __init__(self, base_exec, spec):
         self.base_exec, self.spec, self.cfg = base_exec, spec, STATE.cfg
         self._cal_cache = {}
+        self.memory = STATE.mem
 
     # ---- 动作块
     def compile(self, obs, waypoints):
@@ -415,8 +461,8 @@ def _strict_check(wps):
         raw = sorted(set(w) & {"left_pose", "right_pose", "waist_yaw", "grippers", "base_move"})
         if raw:
             raise ContractError(
-                f"skill track: direct {raw} commands are not available in this benchmark. Use one skill waypoint per "
-                "decision: " + ", ".join(sorted(SKILL_KEYS | {"navigate_to"}))
+                f"skill track: direct {raw} commands are not available in this benchmark. Use skill waypoints "
+                "(one skill per waypoint): " + ", ".join(sorted(SKILL_KEYS | {"navigate_to"}))
                 + ("" if not ALLOW_BASE_MOVE else ", or base_move for small base corrections")
                 + ". A waypoint with only duration_s waits in place.")
 
@@ -502,37 +548,59 @@ def _patch():
             if STRICT:
                 _strict_check(wps)
             return orig_generate(self, observation, decision)
-        if len(wps) != 1:
-            raise ContractError("a skill must be the only waypoint of its decision")
-        names = sorted(SKILL_KEYS & set(w))
-        if len(names) != 1 or set(w) - set(names):
-            raise ContractError(f"one skill per waypoint and nothing else in it, got {sorted(w)}")
-        name = names[0]
+        # 一次决策 = 一串原子操作：每个路点正好一个原子操作（skills/atoms.py）；navigate_to 单独一次决策
+        steps = []
+        for k, wp in enumerate(wps):
+            names = sorted(SKILL_KEYS & set(wp)) if isinstance(wp, dict) else []
+            if len(names) != 1 or set(wp) - set(names):
+                bad = sorted(wp) if isinstance(wp, dict) else wp
+                raise ContractError(f"waypoint {k + 1}: each waypoint of a skill decision is exactly one skill "
+                                    f"{{\"<skill>\": {{arguments}}}}, got {bad}"
+                                    + ("; navigate_to must be the only waypoint of its decision"
+                                       if isinstance(wp, dict) and "navigate_to" in wp else ""))
+            steps.append((names[0], wp[names[0]] if wp[names[0]] is not None else {}))
         if MAX_CALLS and STATE.calls >= MAX_CALLS:
-            raise ContractError(f"skill budget exhausted ({MAX_CALLS} calls this episode); finish with status complete "
-                                "or abandon")
-        args = w[name] if w[name] is not None else {}
+            # 调用次数用完：写 POLICY_DONE_FILE 让钩子判定并结束回合（失败的技能不耗仿真时间，判定卡的 t_max 触发不了，
+            # 12-02 超市抓可乐：模型连续 9 次逆解无解，仿真才走了 6 s）
+            path = os.environ.get("POLICY_DONE_FILE")
+            if path and not os.path.exists(path):
+                with open(path + ".tmp", "w") as f:
+                    json.dump({"status": "abandon", "reason": "skill_budget_exhausted", "calls": STATE.calls,
+                               "wall": time.time()}, f)
+                os.replace(path + ".tmp", path)
+                _log(event="policy_done", status="abandon", reason="skill_budget_exhausted", calls=STATE.calls)
+            raise ContractError(f"skill budget exhausted ({MAX_CALLS} skill decisions this episode); finish with status "
+                                "complete or abandon")
         ctx = A2ACtx(self, self.spec)
         gt_used = []
-        if STATE.gt is not None and isinstance(args, dict):
-            if args.get("gt") is True and not ALLOW_GT_ARGS:
-                raise ContractError("\"gt\" is not a skill argument")
-            try:
-                args, gt_used = STATE.gt.substitute(name, dict(args), observation, allow_all=ALLOW_GT_ARGS)
-            except Exception as e:                    # 真值读不到（钩子还没写真值文件等）：按原参数走，记日志
-                _log(event="gt_error", skill=name, error=f"{type(e).__name__}: {e}")
+        if STATE.gt is not None:
+            subst = []
+            for name, args in steps:
+                if isinstance(args, dict):
+                    if args.get("gt") is True and not ALLOW_GT_ARGS:
+                        raise ContractError("\"gt\" is not a skill argument")
+                    try:
+                        args, used = STATE.gt.substitute(name, dict(args), observation, allow_all=ALLOW_GT_ARGS)
+                        gt_used += used
+                    except Exception as e:            # 真值读不到（钩子还没写真值文件等）：按原参数走，记日志
+                        _log(event="gt_error", skill=name, error=f"{type(e).__name__}: {e}")
+                subst.append((name, args))
+            steps = subst
         STATE.n_jobs += 1
         jid = STATE.n_jobs
+        name = "+".join(n for n, _ in steps)
         try:
-            resolved = L.resolve(ctx, observation, name, args)
-            job = L.SkillJob(name, ctx, resolved, args, gt_used)
+            job = A.SequenceJob(ctx, observation, steps, gt_used)
         except L.SkillFailure as f:
-            job = L.SkillJob.__new__(L.SkillJob)
-            job.name, job.ctx, job.resolved, job.args, job.gt_used = name, ctx, None, args, gt_used
-            job.started, job.chunks = True, 0
-            job.fail_now(f)
+            job = A.failed_job(ctx, steps, f, gt_used)
         job.jid = jid
         job.t0 = None
+        # 守底盘的锚点取决策时的底盘位姿：技能参数（像素反投影 / 真值点）都是按这一刻的底座系换算的
+        # （12-02 K02 L4：开局底盘一直在漂，锚点取第一块动作时已经又转了 2°，手偏 2–3 cm 捏在橘子边上，抬起滑脱）
+        try:
+            job.base_anchor = tuple(ctx.pose_world()) if ctx.pose_world() is not None else None
+        except Exception:
+            job.base_anchor = None
         STATE.pending[jid] = job
         # 第一块只是 2 步原地保持：Agent2Act 的 runtime 会把规划出来的第一块截到 execute_steps，技能的动作块从下一次观测起
         # 由 step 补丁直接下发（不截断，同导航）
@@ -548,7 +616,7 @@ def _patch():
         STATE.job = None
         if job.result.get("result") == "failed":
             STATE.failures += 1
-        summary = {"skill": job.name, **job.result, "chunks": job.chunks,
+        summary = {"skills": job.name, **job.result, "chunks": job.chunks, **_drift_summary(job),
                    "sim_s": round(job.sim_steps * rt.spec.dt_s, 2) if getattr(job, "sim_steps", None) else 0.0,
                    "wall_s": round(time.time() - job.t0, 1) if job.t0 else 0.0}
         if job.gt_used:
@@ -556,12 +624,19 @@ def _patch():
         if STATE.gt is not None and STATE.gt.feedback:
             summary["truth_feedback"] = STATE.gt.truth_feedback()
         msg = {k: v for k, v in summary.items() if k not in ("trace",)}
+        msg["steps"] = [{k: v for k, v in st.items() if k != "trace"} for st in getattr(job, "steps", None) or []]
         STATE.last = msg
         rt._record({"status": "skill_finished", **msg,
-                    "meaning": "Result of the skill call. 'executed' only means the motion was carried out; it does NOT "
-                               "check the task. Judge the effect (door angle, object in place, grasp held) from the new "
-                               "images before the next step."})
-        _log(event="finished", job=job.jid, call=STATE.calls, **summary)
+                    "meaning": "Result of the skill sequence. 'executed' only means every motion was carried out; it does "
+                               "NOT check the task. On failure, failed_step says which skill stopped the sequence (the "
+                               "skills before it were executed, the ones after it were not). Judge the effect (door "
+                               "angle, object in place, grasp held) from the new images before the next step."})
+        for k, st in enumerate(getattr(job, "steps", None) or []):           # 每个原子操作一条（track_summary 按技能统计）
+            _log(event="finished", job=job.jid, call=STATE.calls, step=k + 1, **st)
+        if not getattr(job, "steps", None):                                  # 解析就失败：一条，算在第一个操作上
+            _log(event="finished", job=job.jid, call=STATE.calls, step=1, skill=job.name.split("+")[0],
+                 **{k: v for k, v in job.result.items() if k != "steps"})
+        _log(event="sequence_finished", job=job.jid, call=STATE.calls, **summary)
 
     def step(self, obs):
         key = (*obs.episode_key, obs.instruction)
@@ -588,6 +663,7 @@ def _patch():
                     job.fail_now(L.SkillFailure("ik_unreachable", f"generated motion rejected: {e}"))
                     ch = None
             if ch is not None:
+                _hold_base(job, ch)
                 job.sim_steps = getattr(job, "sim_steps", 0) + ch.steps
                 ch.metadata.update(sequence=self.sequence, mode="motion", planner_status="continue",
                                    issued_steps=ch.steps, generated_steps=ch.steps, skill=job.name)
@@ -606,7 +682,7 @@ def _patch():
             STATE.calls += 1
             job.t0 = time.time()
             _log(event="issued", job=jid, call=STATE.calls, skill=job.name, args=job.args,
-                 resolved=L.public(job.resolved) if job.resolved else None, gt=job.gt_used,
+                 resolved=job.resolved, gt=job.gt_used,
                  immediate_failure=job.result if job.done else None)
         STATE.pending = {}
         return ch
@@ -617,6 +693,7 @@ def _patch():
 
     def reset(self):
         STATE.job, STATE.last, STATE.calls, STATE.failures = None, None, 0, 0
+        STATE.mem = {}
         return orig_reset(self)
 
     rtmod.AgentRuntime.reset = reset

@@ -1,0 +1,6 @@
+{
+ "scene": "genie sandbox store（background/sandbox/store/return_juice；bmkgen mk_store_* BMK）",
+ "map": "configs/nav/maps/sandbox_store",
+ "_doc": "还没标语义地点（2026-12-02）：模型用相对目标 [forward_m, left_m, yaw_rad] 导航。",
+ "places": {}
+}

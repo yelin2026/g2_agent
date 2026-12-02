@@ -1,59 +1,84 @@
 """A 轨给模型的技能说明（接在 Agent2Act 的 BASE_INSTRUCTIONS 后面）和每次决策上下文里的 skills 段。
-同一套文字对所有被测模型相同（BMK 三轨测评设计 · A 轨原则 4）。"""
+技能 = 原子操作（skills/atoms.py），任务 = 原子操作的组合。同一套文字对所有被测模型相同（BMK 三轨测评设计 · A 轨原则 4）。"""
 from __future__ import annotations
 
 from .geometry import attached_size
+
+ATOM_LIST = ["navigate_to", "look_at", "reach", "approach", "close_gripper", "open_gripper", "move_hand", "rotate_wrist",
+             "pull_arc", "shake", "move_both_hands", "retract", "push_base"]
 
 
 def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
     lines = ["", "", "SKILLS (skill track)"]
     if strict:
         lines.append(
-            "In this benchmark you control the robot ONLY through parameterised skills. Direct end-effector poses "
+            "In this benchmark you control the robot ONLY through atomic skills. Direct end-effector poses "
             "(left_pose / right_pose), waist_yaw and raw gripper commands are rejected"
             + ("; base_move remains available for small base corrections." if allow_base_move else ".")
         )
     lines += [
-        "A motion decision whose ONLY waypoint is {\"<skill>\": {arguments}} runs that skill to the end without asking "
-        "you; afterwards recent_events contains a \"skill_finished\" event with result \"executed\" or \"failed\", a "
-        "reason and a message. \"executed\" only means the motion was carried out: the skill does NOT check whether the "
-        "task step succeeded. Look at the new images and decide yourself (is the door open far enough, is the object "
-        "in the gripper, is it on the table). A failed skill moved nothing harmful on purpose; choose different "
-        "arguments (another point, approach, direction, standing position) and try again.",
+        "A motion decision whose waypoints are skills, each waypoint exactly one {\"<skill>\": {arguments}}, runs those "
+        "skills in order without asking you. You may give one skill (and look at the result before the next) or a "
+        "whole sequence (e.g. reach, approach, close_gripper, move_hand up). The sequence stops at the first skill that "
+        "fails. Afterwards recent_events has a \"skill_finished\" event: result \"executed\" or \"failed\", and on "
+        "failure failed_step (1-based), reason and message; steps lists what each skill did. \"executed\" only means "
+        "the motions were carried out: skills do NOT check whether the task step succeeded. Look at the new images and "
+        "decide yourself (is the object in the gripper, is the door open far enough, is it on the table).",
+        "Giving a reach together with the moves that follow it (approach / move_hand / rotate_wrist of the same arm, "
+        "with close_gripper / open_gripper in between) lets the arm planner choose an arm configuration that can do "
+        "the whole sequence; a sequence that cannot be done as a whole fails at step 1 and nothing moves. A reach "
+        "given alone is planned so that approaching the point and lifting 10 cm afterwards stay possible.",
         "Skills do not know where objects are: every target comes from you.",
         "A <point> is either {\"camera\": \"head\" | \"hand_left\" | \"hand_right\", \"pixel\": [u, v]} — a pixel in "
         "that camera image exactly as attached to this request (u to the right, v down, origin at the top-left corner; "
         "image sizes are in context skills.image_sizes) — the skill reads the depth at that pixel and converts it to a "
         "3-D point; or {\"base\": [x, y, z]} in metres in base_link (x forward, y left, z up). Prefer pixels: point at "
-        "the exact part to touch (the handle bar, the top of the object), not at its outline.",
-        "Skills (arm: \"left\" or \"right\"; omitted = the arm on that side):",
-        "  navigate_to: <goal>  (see NAVIGATION SKILL) drive the base.",
-        "  look_at: {\"point\": <point>} or {\"yaw_deg\": d}  turn the waist (torso, both arms and the head camera) toward a "
-        "point / to an absolute waist yaw (0 = straight ahead, positive = left).",
-        "  grasp: {\"arm\", \"point\": <point>, \"approach\": \"top\" | \"front\" | [x, y, z], \"fingers\": \"horizontal\" | "
-        "\"vertical\", \"finger_yaw_deg\": 0, \"insert_m\": 0.0}  open, move to a pre-grasp 12 cm before the point along "
-        "the approach direction, move in until the gripper centre is at the point (+ insert_m further along the "
-        "approach), close, lift 10 cm. Fingers close across the approach direction; \"horizontal\" closes them from "
-        "left/right, \"vertical\" from above/below; finger_yaw_deg rotates the closing direction about the approach. "
-        "Failures: ik_unreachable (stand closer / choose another approach), blocked (hit something before reaching "
-        "the point), closed_empty (nothing between the fingers), slipped.",
-        "  place: {\"arm\", \"point\": <point on the support surface>, \"release_height_m\": 0.08}  carry the held "
-        "object above the point, lower until the gripper centre is release_height_m above the point, open, lift the "
-        "hand. If lowering hits something it stops without releasing (failure blocked).",
-        "  open_articulated: {\"arm\", \"handle\": <point on the handle>, \"direction\": \"left\" | \"right\" | \"up\" | "
-        "\"down\" | \"pull\", \"target_deg\": 90, \"pull_m\": 0.25}  grasp the handle and open the door: direction is the "
-        "side the door swings toward as seen from the robot (the hinge side: a door hinged on its left edge swings "
-        "open to the left; \"up\" for a flap hinged at the top, \"down\" for one hinged at the bottom, \"pull\" for a "
-        "drawer pulled straight out by pull_m). The skill estimates the hinge radius from depth and from how the "
-        "handle actually moves, pulls in steps up to about target_deg, releases and backs off. A wrong direction "
-        "usually fails with blocked or slipped. It does not report the door angle: check it in the images and call "
-        "again (with a smaller target_deg) if the door is not open far enough.",
-        "  push_cart: {\"goal\": <navigate_to goal>}  with the cart handle already grasped, drive base and cart together "
-        "to the goal (turn, drive, turn). Failures: not_holding, blocked, slipped.",
-        "  release: {\"arm\": \"left\" | \"right\" | \"both\"}  open the gripper(s).",
-        "  retract: {\"arm\": \"left\" | \"right\" | \"both\"}  move the arm(s) back to the safe pose close to the body.",
-        "Every skill call counts toward the episode budget and the episode time limit (skill execution time counts); "
-        "plan efficiently. When the task is done, return status complete.",
+        "the exact part to touch (the handle bar, the top of the object, the free spot on the table).",
+        "A <direction> is up, down, forward, back, left, right (base_link), advance / retreat (along / against the "
+        "gripper's current approach direction) or a base_link vector [x, y, z].",
+        "Skills (arm: \"left\" or \"right\"; omitted = the arm used last, or for reach the arm on the point's side):",
+        "  navigate_to: <goal>  (see NAVIGATION SKILL) drive the base. Always the only waypoint of its decision.",
+        "  look_at: {\"point\": <point>} or {\"yaw_deg\": d}  turn the waist (torso, both arms and the head camera) "
+        "toward a point / to an absolute waist yaw (0 = straight ahead, positive = left).",
+        "  reach: {\"arm\", \"point\": <point>, \"approach\": \"top\" | \"front\" | \"normal\" | [x, y, z], "
+        "\"fingers\": \"horizontal\" | \"vertical\", \"finger_yaw_deg\", \"standoff_m\": 0.12, \"insert_m\": 0.0}  "
+        "move the gripper to standoff_m before the target along the approach direction, open (unless it is holding "
+        "something). The target is the point moved insert_m further along the approach (negative = stop short, e.g. "
+        "-0.05 to end 5 cm above a table spot). approach: \"top\" = from above, \"front\" = horizontally from the "
+        "robot, \"normal\" = straight into the surface at the point (estimated from depth; use it for handles on "
+        "doors and drawers), or a vector. Fingers close across the approach; \"horizontal\" from left/right, "
+        "\"vertical\" from above/below; finger_yaw_deg rotates them about the approach (omitted: the skill tries a "
+        "few). Failures: ik_unreachable (stand closer, use the other arm, change the approach), blocked.",
+        "  approach: {\"arm\", \"distance_m\"}  move straight along the gripper's approach direction; default = up to "
+        "the reach target. Touching things at the end is normal. Failure: blocked (stopped well before the target).",
+        "  close_gripper: {\"arm\"}  close and hold. Failure: closed_empty (nothing between the fingers).",
+        "  open_gripper: {\"arm\": \"left\" | \"right\" | \"both\"}  open (release).",
+        "  move_hand: {\"arm\", \"direction\": <direction>, \"distance_m\": 0.10}  move the gripper in a straight line "
+        "keeping its orientation: lift (up 0.10–0.15), lower onto a surface (down), back off (retreat 0.08), press a "
+        "button (down 0.03–0.05 after reaching 5 cm above it), push or pull. Failures: blocked, slipped (a held object "
+        "fell out).",
+        "  rotate_wrist: {\"arm\", \"angle_deg\", \"axis\": \"approach\" | \"forward\" | \"left\" | \"up\" | [x, y, z]}  "
+        "rotate the gripper about its centre (pour: hold the container above the target, then rotate 100–130 deg "
+        "about forward; rotate back afterwards). Failure: slipped.",
+        "  pull_arc: {\"arm\", \"direction\": \"left\" | \"right\" | \"up\" | \"down\", \"target_deg\": 90}  with a door / "
+        "lid handle already grasped (reach with approach \"normal\", approach, close_gripper), swing it open along an "
+        "arc: direction is the side the door swings toward as seen from the robot (a door hinged on its left edge "
+        "swings open to the left; up for a flap hinged at the top). The skill estimates the hinge radius from depth "
+        "and from how the handle actually moves, and stops at about target_deg without releasing. A drawer is pulled "
+        "with move_hand retreat instead. Failures: blocked or slipped (often a wrong direction), no_progress. It does "
+        "not report the door angle: check it in the images.",
+        "  shake: {\"arm\", \"angle_deg\": 20, \"times\": 4, \"axis\": \"left\"}  rock a held object back and forth.",
+        "  move_both_hands: {\"direction\", \"distance_m\"}  with one object held by both grippers, move both together.",
+        "  retract: {\"arm\": \"left\" | \"right\" | \"both\"}  bring the arm(s) back close to the body; an arm holding "
+        "something carries it in front of the body (do this before navigate_to).",
+        "  push_base: {\"goal\": <navigate_to goal>}  with a cart handle grasped, drive base and cart together to the "
+        "goal. Failures: not_holding, blocked, slipped.",
+        "Typical sequences: pick = reach (top or front) + approach + close_gripper + move_hand up; place = reach "
+        "(point on the support, insert_m about -(half the object height + 0.01), standoff 0.10) + approach + "
+        "open_gripper + move_hand up; open a door = reach (handle, approach normal) + approach + close_gripper + "
+        "pull_arc, then open_gripper + move_hand retreat + retract.",
+        "Every skill decision counts toward the episode budget and the episode time limit (skill execution time "
+        "counts); plan efficiently. When the task is done, return status complete.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -67,16 +92,16 @@ def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int) -
             w, h = attached_size(k["width"], k["height"], cfg.image_max_side)
             sizes[cam] = [w, h]
     out = {
-        "waypoint_form": "{\"<skill>\": {arguments}} as the only waypoint of a motion decision",
-        "available": ["navigate_to", "look_at", "grasp", "place", "open_articulated", "push_cart", "release", "retract"]
-        + (["base_move"] if allow_base_move else []),
+        "waypoint_form": "each waypoint is exactly one {\"<skill>\": {arguments}}; several waypoints = a sequence run in "
+                         "order (navigate_to alone)",
+        "available": ATOM_LIST + (["base_move"] if allow_base_move else []),
         "direct_pose_control": not strict,
         "image_sizes": sizes,
         "point_forms": ["{\"camera\": name, \"pixel\": [u, v]}", "{\"base\": [x, y, z]}"],
-        "calls_this_episode": state.calls,
-        "failed_calls_this_episode": state.failures,
+        "skill_decisions_this_episode": state.calls,
+        "failed_decisions_this_episode": state.failures,
         "last_result": state.last,
     }
     if max_calls:
-        out["call_budget"] = max_calls
+        out["decision_budget"] = max_calls
     return out

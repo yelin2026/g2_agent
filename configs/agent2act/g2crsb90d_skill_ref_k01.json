@@ -100,13 +100,33 @@
    {
     "mode": "motion",
     "instruction": "open the microwave door",
-    "reason": "skill reference script (ground-truth arguments)",
+    "reason": "skill reference script: atomic skills, ground-truth targets",
     "motion": {
      "frame": "base_link",
      "waypoints": [
       {
-       "open_articulated": {
+       "reach": {
         "gt": true
+       }
+      },
+      {
+       "approach": {}
+      },
+      {
+       "close_gripper": {}
+      },
+      {
+       "pull_arc": {
+        "gt": true
+       }
+      },
+      {
+       "open_gripper": {}
+      },
+      {
+       "move_hand": {
+        "direction": "retreat",
+        "distance_m": 0.08
        }
       }
      ]

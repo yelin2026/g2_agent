@@ -83,13 +83,25 @@
    {
     "mode": "motion",
     "instruction": "grasp the orange",
-    "reason": "skill reference script (ground-truth arguments)",
+    "reason": "skill reference script: atomic skills, ground-truth targets",
     "motion": {
      "frame": "base_link",
      "waypoints": [
       {
-       "grasp": {
+       "reach": {
         "gt": true
+       }
+      },
+      {
+       "approach": {}
+      },
+      {
+       "close_gripper": {}
+      },
+      {
+       "move_hand": {
+        "direction": "up",
+        "distance_m": 0.1
        }
       }
      ]
@@ -106,7 +118,7 @@
      "waypoints": [
       {
        "retract": {
-        "arm": "right"
+        "arm": "both"
        }
       }
      ]
@@ -134,13 +146,25 @@
    {
     "mode": "motion",
     "instruction": "place the orange",
-    "reason": "skill reference script (ground-truth arguments)",
+    "reason": "skill reference script: atomic skills, ground-truth targets",
     "motion": {
      "frame": "base_link",
      "waypoints": [
       {
-       "place": {
+       "reach": {
         "gt": true
+       }
+      },
+      {
+       "approach": {}
+      },
+      {
+       "open_gripper": {}
+      },
+      {
+       "move_hand": {
+        "direction": "up",
+        "distance_m": 0.1
        }
       }
      ]

@@ -1,4 +1,4 @@
-"""A 轨技能库（skills/）离线测试：几何、参数解析、各技能的成功 / 失败路径。用一个很小的假仿真代替 Agent2Act + Isaac：
+"""A 轨技能库（skills/）离线测试：几何、参数解析、门面估计、规划器、守底盘（原子操作本身见 tests/test_atoms.py）。用一个很小的假仿真代替 Agent2Act + Isaac：
 手臂按指令到位（门、物体约束时按约束走），夹爪合上时手指间有东西就停在半合，否则全合。"""
 import math
 
@@ -164,20 +164,6 @@ def execute(w: World, ch):
                       yaw + dyaw]
 
 
-def run_job(ctx, w, name, args, max_chunks=200):
-    obs = w.obs()
-    resolved = L.resolve(ctx, obs, name, args)
-    job = L.SkillJob(name, ctx, resolved, args)
-    n = 0
-    while True:
-        ch = job.next_chunk(w.obs())
-        if ch is None:
-            return job
-        execute(w, ch)
-        n += 1
-        assert n < max_chunks
-
-
 # ================================================================= 几何
 def test_quat_roundtrip():
     for axis, ang in (([0, 0, 1], 0.3), ([1, 1, 0], 2.0), ([0, 1, 0], math.pi * 0.999)):
@@ -249,69 +235,9 @@ def test_resolve_errors():
     with pytest.raises(L.SkillFailure) as e:
         L.resolve_point(ctx, w.obs(), {"camera": "head", "pixel": [5000, 10]})
     assert e.value.reason == "invalid_args"
-    with pytest.raises(L.SkillFailure) as e:
-        L.resolve(ctx, w.obs(), "grasp", {"point": {"base": [0.5, 0, 1]}, "speed": 3})
-    assert e.value.reason == "invalid_args"
 
 
-# ================================================================= grasp / place / release / retract
-def test_grasp_success_and_place():
-    w = World()
-    w.objects["orange"] = np.array([0.55, -0.1, 0.9])
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "grasp", {"arm": "right", "point": {"base": [0.55, -0.1, 0.9]}, "approach": "top"})
-    assert job.result["result"] == "executed", job.result
-    assert w.held["right"] == "orange"
-    assert w.objects["orange"][2] == pytest.approx(1.0, abs=1e-6)            # 抬了 10 cm
-    job = run_job(ctx, w, "place", {"point": {"base": [0.6, 0.1, 0.72]}, "release_height_m": 0.05})
-    assert job.result["result"] == "executed", job.result
-    assert w.held["right"] is None
-    assert np.allclose(w.objects["orange"], [0.6, 0.1, 0.77], atol=1e-6)
-
-
-def test_grasp_closed_empty_when_point_is_off():
-    w = World()
-    w.objects["orange"] = np.array([0.55, -0.1, 0.9])
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "grasp", {"arm": "right", "point": {"base": [0.55, -0.2, 0.9]}})
-    assert job.result["result"] == "failed" and job.result["reason"] == "closed_empty"
-
-
-def test_grasp_ik_unreachable():
-    w = World()
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "grasp", {"arm": "right", "point": {"base": [1.6, -0.1, 0.9]}})
-    assert job.result["reason"] == "ik_unreachable"
-
-
-def test_place_requires_holding():
-    w = World()
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "place", {"arm": "right", "point": {"base": [0.6, 0, 0.7]}})
-    assert job.result["reason"] == "not_holding"
-
-
-def test_retract_carries_held_object_above_base():
-    w = World()
-    w.objects["orange"] = np.array([0.55, -0.1, 0.9])
-    ctx = FakeCtx(w)
-    run_job(ctx, w, "grasp", {"arm": "right", "point": {"base": [0.55, -0.1, 0.9]}})
-    job = run_job(ctx, w, "retract", {"arm": "both"})
-    assert job.result["result"] == "executed" and job.result["carry"] == ["right"]
-    assert np.allclose(w.tcp["right"], ctx.cfg.carry_tcp["right"])
-
-
-def test_look_at_range():
-    w = World()
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "look_at", {"yaw_deg": 30})
-    assert job.result["result"] == "executed"
-    with pytest.raises(L.SkillFailure) as e:
-        L.resolve(ctx, w.obs(), "look_at", {"yaw_deg": 200})
-    assert e.value.reason == "out_of_range"
-
-
-# ================================================================= open_articulated
+# ================================================================= 门面估计
 def door_world(hinge_y=0.1, handle_y=-0.25, plane_x=0.8, z=1.05, with_depth=True):
     w = World()
     H = np.array([plane_x, hinge_y, z])
@@ -333,86 +259,6 @@ def test_door_geometry_from_depth():
     assert np.allclose(geo["d"], [0, 1, 0], atol=0.02)                  # 铰链在左（+y）
     assert geo["radius_source"] == "depth_edge"
     assert geo["r"] == pytest.approx(0.33, abs=0.03)                      # 真值 0.35，门边往里 2 cm
-
-
-def test_open_door_left_converges_to_target():
-    w = door_world()
-    ctx = FakeCtx(w)
-    u, v, _ = w.cam.project(w.door["handle0"])
-    job = run_job(ctx, w, "open_articulated", {"arm": "left", "handle": {"camera": "head", "pixel": [u, v]},
-                                               "direction": "left", "target_deg": 80})
-    assert job.result["result"] == "executed", job.result
-    assert 70 <= w.door["angle"] <= 92
-    assert "door_angle" not in str(job.result)                           # 技能不报门的角度
-
-
-def test_open_door_wrong_prior_radius_corrected_by_feedback():
-    w = door_world()
-    w.door["H"] = np.array([0.8, 0.3, 1.05])                               # 真半径 0.55
-    # 门面一直延伸到 y = 0.9（看不到门边）：半径只能用先验 0.35，靠拉动反馈修正
-    w.depth = render_plane_scene(w.cam, plane_x=0.8, y_range=(-0.3, 0.9), z_range=(0.85, 1.25))
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "open_articulated", {"arm": "left", "handle": {"base": [0.8, -0.25, 1.05]},
-                                               "direction": "left", "target_deg": 70})
-    assert job.resolved["door"]["radius_source"] == "prior"
-    assert job.result["result"] == "executed", job.result
-    assert w.door["angle"] >= 60
-    assert job.result["radius_estimate_m"] == pytest.approx(0.35)           # 报的是开局估计；修正过程在 trace 里
-
-
-def test_open_door_without_depth_falls_back():
-    w = door_world(with_depth=False)
-    ctx = FakeCtx(w)
-    r = L.resolve(ctx, w.obs(), "open_articulated", {"handle": {"base": [0.8, -0.25, 1.05]}, "direction": "left"})
-    assert r["door"]["normal_source"] == "fallback_facing_robot" and r["door"]["radius_source"] == "prior"
-
-
-def test_open_door_wrong_direction_fails():
-    w = door_world()
-    ctx = FakeCtx(w)
-    u, v, _ = w.cam.project(w.door["handle0"])
-    job = run_job(ctx, w, "open_articulated", {"arm": "left", "handle": {"camera": "head", "pixel": [u, v]},
-                                               "direction": "right", "target_deg": 80})
-    assert job.result["result"] == "failed"
-    assert job.result["reason"] in ("slipped", "blocked", "no_progress")
-    assert w.door["angle"] < 45
-
-
-def test_open_door_missed_handle():
-    w = door_world()
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "open_articulated", {"arm": "left", "handle": {"base": [0.8, -0.15, 1.05]}, "direction": "left"})
-    assert job.result["reason"] == "closed_empty"
-
-
-# ================================================================= push_cart
-def test_push_cart_success_and_blocked():
-    w = World()
-    w.grip_meas = [-0.6, -0.6]
-    ctx = FakeCtx(w)
-    job = run_job(ctx, w, "push_cart", {"goal": (1.0, 0.5, 0.0)})
-    assert job.result["result"] == "executed", job.result
-    assert math.hypot(w.base[0] - 1.0, w.base[1] - 0.5) < ctx.cfg.cart_tol_m
-    w2 = World()
-    w2.grip_meas = [-0.6, -0.6]
-    w2.base_blocked = True
-    job = run_job(FakeCtx(w2), w2, "push_cart", {"goal": (1.0, 0.0, 0.0)})
-    assert job.result["reason"] == "blocked"
-    w3 = World()
-    job = run_job(FakeCtx(w3), w3, "push_cart", {"goal": (1.0, 0.0, 0.0)})
-    assert job.result["reason"] == "not_holding"
-
-
-def test_public_strips_arrays_and_private():
-    w = World()
-    w.depth = render_plane_scene(w.cam)
-    ctx = FakeCtx(w)
-    u, v, _ = w.cam.project([0.8, 0.0, 1.0])
-    r = L.resolve(ctx, w.obs(), "grasp", {"point": {"camera": "head", "pixel": [u, v]}, "approach": "front"})
-    pub = L.public(r)
-    import json
-    json.dumps(pub)
-    assert "_cam" not in json.dumps(pub)
 
 
 # ================================================================= 规划器（照参考解 orange_ik.py）
@@ -496,25 +342,6 @@ def execute_planned(w, ctx, ch):
         w.objects[w.held[arm]] = w.tcp[arm].copy()
 
 
-def test_planned_grasp_uses_joint_trajectory():
-    w = World()
-    w.objects["orange"] = np.array([0.55, -0.1, 0.9])
-    ctx = PlannedCtx(w)
-    R = L.resolve(ctx, w.obs(), "grasp", {"arm": "right", "point": {"base": [0.55, -0.1, 0.9]}, "approach": "top"})
-    w.rot["right"] = R["rot"]                      # 假仿真不算姿态：直接设成抓取姿态
-    job = L.SkillJob("grasp", ctx, R, {})
-    kinds = []
-    while True:
-        ch = job.next_chunk(w.obs())
-        if ch is None:
-            break
-        kinds.append(ch["kind"])
-        execute_planned(w, ctx, ch)
-    assert job.result["result"] == "executed", job.result
-    assert kinds[:2] == ["rows", "rows"] and "grip" in kinds
-    assert w.held["right"] == "orange"
-
-
 def test_interp_rejects_hand_dipping_and_entry_lifts_first():
     # 假 FK：夹爪高度 = 关节 2 减去关节 4 的“下探”量（关节 4 在 0.5 附近时手最低）
     def tcp_z(q, side):
@@ -549,3 +376,87 @@ def test_vertical_fit_ignores_glass_and_angled_door():
     u, v, _ = cam.project(P0)
     n, _ = Gm.vertical_surface_normal(cam, depth, u, v)
     assert float(n @ n_true) > math.cos(math.radians(3))
+
+
+def test_base_hold_pulls_back_to_anchor():
+    """手臂技能每块都带 POSE_DELTA，把底盘拉回技能开始时的位姿（12-01 K02 L1/L4 底盘被手臂带着转 13–24°）。"""
+    import importlib.util
+    import math
+    import pathlib
+    p = pathlib.Path(__file__).resolve().parents[1] / "tools/skills/a2a_skill_serve.py"
+    spec = importlib.util.spec_from_file_location("a2a_skill_serve_t", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+
+    poses = [(1.0, 2.0, 0.0), (1.0, 2.0, math.radians(-10.0)), (1.1, 2.0, 0.0), (1.001, 2.001, 0.001)]
+
+    class Ctx:
+        def pose_world(self):
+            return poses.pop(0)
+
+    class Job:
+        name, ctx = "grasp", Ctx()
+
+    class Ch:
+        def __init__(self):
+            self.steps, self.base = 5, []
+
+    job = Job()
+    ch = Ch(); m._hold_base(job, ch)                       # 第一块：记下锚点，零位移守住
+    assert ch.base == [[0.0, 0.0, 0.0]] * 5
+    ch = Ch(); m._hold_base(job, ch)                       # 转了 -10°：往回转，单块限 3°
+    assert abs(ch.base[0][2] - math.radians(3.0)) < 1e-9 and len(ch.base) == 5
+    ch = Ch(); m._hold_base(job, ch)                       # 往前跑了 10 cm：往回 3 cm
+    assert abs(ch.base[0][0] + 0.03) < 1e-9 and abs(ch.base[0][1]) < 1e-9
+    ch = Ch(); m._hold_base(job, ch)                       # 死区内不动
+    assert ch.base[0] == [0.0, 0.0, 0.0]
+    assert m._drift_summary(job)["base_drift_max"] == {"m": 0.1, "deg": 10.0}
+
+    cart = Job(); cart.name = "push_base"
+    ch = Ch(); ch.base = [[0.1, 0, 0]] * 5
+    m._hold_base(cart, ch)                                 # push_base 自己发底盘指令，不动
+    assert ch.base[0] == [0.1, 0, 0]
+
+
+def test_base_hold_uses_decision_anchor():
+    """锚点在决策时就记下（技能参数按那一刻的底座系换算）：第一块就往回拉。"""
+    import importlib.util
+    import math
+    import pathlib
+    p = pathlib.Path(__file__).resolve().parents[1] / "tools/skills/a2a_skill_serve.py"
+    spec = importlib.util.spec_from_file_location("a2a_skill_serve_t2", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+
+    class Ctx:
+        def pose_world(self):
+            return (0.0, 0.0, math.radians(2.0))
+
+    class Job:
+        name, ctx, base_anchor = "grasp", Ctx(), (0.0, 0.0, 0.0)
+
+    class Ch:
+        steps, base = 3, []
+
+    ch = Ch()
+    m._hold_base(Job(), ch)
+    assert abs(ch.base[0][2] + math.radians(2.0)) < 1e-9
+
+
+def test_interp_floor_z_allows_small_dips_high_above():
+    def tcp_z(q, side):
+        return 0.95 - 0.01 * math.exp(-((q[7 + 4] - 0.5) ** 2) / 0.02)      # 途中只下探 1 cm
+    pl = ArmPlanner(fake_ik, fake_elbow, LIM, {"left": [0, 0, 0.137], "right": [0, 0, 0.137]}, tcp_z=tcp_z)
+    a = [0.0] * 14
+    b = [0.0] * 14
+    a[7:14] = [0.4, -0.2, 1.0, 1.0, 0.0, 0, 0]
+    b[7:14] = [0.5, -0.1, 1.0, 1.0, 1.0, 0, 0]
+    assert pl.interp(a, b, "right")                              # 1 cm < 2 cm 门限
+    def tcp_z2(q, side):
+        return 0.95 - 0.04 * math.exp(-((q[7 + 4] - 0.5) ** 2) / 0.02)     # 下探 4 cm
+    pl.tcp_z = tcp_z2
+    with pytest.raises(PlanError):
+        pl.interp(a, b, "right")
+    assert pl.interp(a, b, "right", floor_z=0.87)                # 离抓取点还远：放行
+    with pytest.raises(PlanError):
+        pl.interp(a, b, "right", floor_z=0.93)

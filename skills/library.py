@@ -1,4 +1,5 @@
-"""A 轨（技能轨）的技能库。技能只负责“怎么动”；“动哪里、往哪动、站在哪、做成没有”由模型决定（docs/three_track_eval.md）。
+"""A 轨（技能轨）原子操作的共用部件：参数解析（像素 / base_link 点）、末端直线移动、到位 / 夹爪检查、门面几何（深度图）。
+原子操作本身在 skills/atoms.py（2026-12-02 起技能 = 原子操作，任务 = 原子操作的组合）。技能只负责“怎么动”；“动哪里、往哪动、站在哪、做成没有”由模型决定（docs/three_track_eval.md）。
 
 设计原则（BMK 三轨测评设计 · A 轨）：
   1. 参数由模型给，技能不读真值：目标点来自模型给的图像点（+ 同一帧深度图反投影）或 base_link 坐标；门的法向、转轴半径都从
@@ -7,8 +8,8 @@
   3. 技能不判成功：执行完只说“执行完了”，门开到多少、东西在不在车里由模型看图判断；最终成败仍由判定卡离线判。
   4. 技能集对所有模型相同；每次调用记进 skill_log.jsonl（调用次数、失败次数、耗时），报告里列出。
 
-每个技能是一个生成器：先 `obs = yield` 拿到第一帧观测，之后每 `obs = yield <动作块>` 一次，仿真执行完这块、
-回来下一帧观测；正常结束 `return {细节}`，失败 `raise SkillFailure(原因, 说明)`。动作块由 ctx（启动器里的 Agent2Act 适配）生成，
+原子操作是生成器：每 `obs = yield <动作块>` 一次，仿真执行完这块、回来下一帧观测；正常结束返回 (细节, 观测)，
+失败 `raise SkillFailure(原因, 说明)`。动作块由 ctx（启动器里的 Agent2Act 适配）生成，
 这里不碰 Agent2Act 的类，离线单测用假的 ctx。
 """
 from __future__ import annotations
@@ -24,7 +25,6 @@ from .geometry import (UP, attached_size, axis_angle, end_pose_for_tcp, gripper_
 
 ARMS = ("left", "right")
 CAMERAS = ("head", "hand_left", "hand_right")
-SKILLS = ("grasp", "place", "open_articulated", "look_at", "push_cart", "release", "retract")
 # 失败原因（返回给模型的 reason 字段；报告按它分类）
 REASONS = ("invalid_args", "no_depth", "ik_unreachable", "blocked", "closed_empty", "slipped", "not_holding",
            "out_of_range", "no_progress", "no_localization")
@@ -90,10 +90,11 @@ class SkillConfig:
     plan_seeds: int = 60
     via_above_m: float = 0.08          # 预抓取点上方再加的进入点
     contact_tol_m: float = 0.07        # 最后贴上物体 / 把手那一步允许差多少（接触是正常的）
-    door_elbow_min_y: float = 0.08     # 左手开门时肘部离躯干中线的下限（17 cm 时 5 个布局都解不出）
+    door_elbow_min_y: float = 0.08     # 水平接近（开门抓把手、侧抓）时肘部离躯干中线的下限（17 cm 时 K01 5 个布局都解不出）
     joint_row_s: float = 0.10          # 关节插值点（每点每关节 ≤ 0.06 rad）之间的时间
     cart_row_s: float = 0.35           # 直线反解点（2 cm / 6°）之间的时间
     lift_row_s: float = 0.5            # 拿着东西抬起时更慢（12-01 K02 L0/L1 抬起时橘子滑脱）
+    entry_floor_above_m: float = 0.06  # 进入抓取时关节插值途中，手至少比抓取点高多少（再往上的小下探不算）
     grasp_hold_s: float = 1.0          # 合爪后再保持多久才抬
 
     @classmethod
@@ -293,124 +294,13 @@ def set_grip(ctx, obs, arm, value, ramp_s=None, hold_s=None):
                           hold_s if hold_s is not None else ctx.cfg.grip_hold_s)
 
 
-# ====================================================================== 技能
+# ====================================================================== 关节轨迹 / 直线移动 / 门面几何
 def rows_chunks(ctx, obs, arm, rows, seconds_per_row, grip=None):
     """预先解好的关节点列 → 动作块列表（点间线性插值，每块不超过 max_chunk_steps）。"""
     return ctx.rows_chunks(obs, arm, rows, seconds_per_row, grip)
 
 
 GRASP_YAWS = (0.0, 90.0, 45.0, -45.0)      # 模型没给 finger_yaw_deg 时依次试的两指朝向（同参考解 orange_ik.YAWS）
-
-
-def plan_grasp(ctx, obs, R):
-    """照参考解：抓取位姿多初值逆解 → 只留肘部朝外、关节有余量、能沿直线反解回预抓取点的分支 → 抬起段也要解得出 →
-    进入点从当前姿态关节插值（途中查肘部）。返回 (rot, approach, descend, lift) 或抛 ik_unreachable。"""
-    from .planner import PlanError
-    cfg, arm = ctx.cfg, R["arm"]
-    pl = ctx.planner(obs, arm)
-    home = ctx.q14(obs)
-    G, z = R["tcp"], R["rot"][:, 2]
-    pre = G - z * cfg.pregrasp_m
-    lift = G + (UP * cfg.lift_m if R["approach_name"] == "top" else (-z * cfg.retreat_m + UP * cfg.lift_m * 0.6))
-    yaws = (0.0,) if R.get("yaw_given") else GRASP_YAWS
-    best, errs = None, []
-    for yaw in yaws:
-        rk = axis_angle(z, math.radians(yaw)) @ R["rot"]
-        via = pre + UP * cfg.via_above_m                  # 预抓取上方再留一段：进入时手从上面来，不贴着台面横扫
-        cur_tcp, cur_rot = tcp_now(ctx, obs, arm)
-        for path in pl.branches(G, rk, [pre, via], home, arm, n=cfg.plan_seeds):
-            try:
-                lift_rows = pl.chain(path[-1], [G, lift], rk, arm)
-                approach = pl.entry(home, path[0], cur_tcp, cur_rot, via[2], arm)
-            except PlanError as e:
-                errs.append(str(e)[:80])
-                continue
-            s = pl.sl(arm)
-            cost = max(abs(a - b) for a, b in zip(path[0][s], home[s]))
-            if best is None or cost < best[0]:
-                best = (cost, rk, approach, path, lift_rows, yaw)
-            break                                     # 这个朝向里离当前最近的能走通的分支
-    if best is None:
-        raise SkillFailure("ik_unreachable", f"grasp: no collision-free configuration of the {arm} arm reaches gripper centre "
-                           f"[{G[0]:.3f}, {G[1]:.3f}, {G[2]:.3f}] m (base_link) from a pre-grasp {cfg.pregrasp_m:.2f} m back "
-                           "along the approach (stand closer or choose another approach)", tried=errs[:3])
-    return best
-
-
-def plan_reach(ctx, obs, arm, G, rots, back_pts, lift_to_z, what, elbow_min_y=None):
-    """通用版（开门抓把手用）：目标 G、几个候选姿态，沿 back_pts 反解；返回 (rot, 进入关节点列, 反解点列)。"""
-    from .planner import PlanError
-    pl = ctx.planner(obs, arm)
-    if elbow_min_y is not None:
-        pl.elbow_min_y = elbow_min_y
-    home = ctx.q14(obs)
-    cur_tcp, cur_rot = tcp_now(ctx, obs, arm)
-    s = pl.sl(arm)
-    best, errs = None, []
-    for rk in rots:
-        for path in pl.branches(G, rk, back_pts, home, arm, n=ctx.cfg.plan_seeds):
-            try:
-                approach = pl.entry(home, path[0], cur_tcp, cur_rot, lift_to_z, arm)
-            except PlanError as e:
-                errs.append(str(e)[:80])
-                continue
-            cost = max(abs(a - b) for a, b in zip(path[0][s], home[s]))
-            if best is None or cost < best[0]:
-                best = (cost, rk, approach, path)
-            break
-    if best is None:
-        raise SkillFailure("ik_unreachable", f"{what}: no collision-free configuration of the {arm} arm reaches gripper centre "
-                           f"[{G[0]:.3f}, {G[1]:.3f}, {G[2]:.3f}] m (base_link) (stand elsewhere)", tried=errs[:3])
-    return best[1], best[2], best[3]
-
-
-def skill_grasp(ctx, R: dict):
-    """grasp：预抓取点（张开）→ 贴近到抓取点 → 合爪 → 抬起。失败：逆解不收敛、被挡、合空、抬起时滑脱。
-    有规划器时（Agent2Act 启动器里）按参考解的方式预先解好整条关节轨迹；没有时（离线测试）逐段末端直线移动。"""
-    cfg, arm = ctx.cfg, R["arm"]
-    G, rot = R["tcp"], R["rot"]
-    z = rot[:, 2]
-    obs = yield
-    if getattr(ctx, "planner", None) is not None:
-        _, rot, approach, descend, lift_rows, yaw = plan_grasp(ctx, obs, R)
-        for ch in rows_chunks(ctx, obs, arm, approach, cfg.joint_row_s, cfg.gripper_open):
-            obs = yield ch
-        for ch in rows_chunks(ctx, obs, arm, descend, cfg.cart_row_s):
-            obs = yield ch
-        # 最后贴上物体时指尖会碰到物体 / 台面，停在差几厘米处是正常的（12-01 K02：手正对橘子、指尖碰到台面，差 5.7 cm）；
-        # 抓没抓住由合爪后的开合判断
-        check_arrival(ctx, obs, arm, G, rot, "approach", tol_m=cfg.contact_tol_m, tol_deg=cfg.track_tol_deg)
-        obs = yield set_grip(ctx, obs, arm, cfg.gripper_closed, hold_s=cfg.grasp_hold_s)
-        g = grip_value(ctx, obs, arm)
-        if cfg.is_empty(g):
-            raise SkillFailure("closed_empty", f"the {arm} gripper closed completely: nothing between the fingers",
-                               gripper=round(g, 3))
-        for ch in rows_chunks(ctx, obs, arm, lift_rows, cfg.lift_row_s):
-            obs = yield ch
-        g = grip_value(ctx, obs, arm)
-        if cfg.is_empty(g):
-            raise SkillFailure("slipped", f"the object slipped out of the {arm} gripper while lifting", gripper=round(g, 3))
-        return {"gripper": round(g, 3), "finger_yaw_deg": yaw if not R.get("yaw_given") else None}
-    pre = G - z * cfg.pregrasp_m
-    ch, rot = compile_move(ctx, obs, arm, pre, rot, grip=cfg.gripper_open, what="pre-grasp")
-    obs = yield ch
-    check_arrival(ctx, obs, arm, pre, rot, "pre-grasp")
-    ch, rot = compile_move(ctx, obs, arm, G, rot, slow=True, allow_flip=False, what="approach")
-    obs = yield ch
-    check_arrival(ctx, obs, arm, G, rot, "approach")
-    obs = yield set_grip(ctx, obs, arm, cfg.gripper_closed)
-    g = grip_value(ctx, obs, arm)
-    if cfg.is_empty(g):
-        raise SkillFailure("closed_empty", f"the {arm} gripper closed completely: nothing between the fingers",
-                           gripper=round(g, 3))
-    lift = G + (UP * cfg.lift_m if R["approach_name"] == "top" else (-z * cfg.retreat_m + UP * cfg.lift_m * 0.6))
-    ch, rot = compile_move(ctx, obs, arm, lift, rot, slow=True, allow_flip=False, what="lift")
-    obs = yield ch
-    g = grip_value(ctx, obs, arm)
-    if cfg.is_empty(g):
-        raise SkillFailure("slipped", f"the object slipped out of the {arm} gripper while lifting", gripper=round(g, 3))
-    e, _ = tracking_error(ctx, obs, arm, lift, rot)
-    return {"gripper": round(g, 3), "lift_error_m": round(e, 3)}
 
 
 def line_moves(ctx, obs, arm, pts, rot, what):
@@ -431,66 +321,6 @@ def line_moves(ctx, obs, arm, pts, rot, what):
         ch, rot = compile_move(ctx, obs, arm, np.asarray(p, float), rot, slow=True, allow_flip=False, what=what)
         obs = yield ch
     return obs
-
-
-def skill_place(ctx, R: dict):
-    """place：（先抬高）移到放置点上方 → 下放到放置高度 → 松爪 → 抬手。下放途中被挡就停、不松手、返回失败。"""
-    cfg, arm = ctx.cfg, R["arm"]
-    P, h = R["p"], R["release_height_m"]
-    obs = yield
-    g = grip_value(ctx, obs, arm)
-    if cfg.is_empty(g) or cfg.is_open(g):
-        raise SkillFailure("not_holding", f"the {arm} gripper is not holding anything (gripper {g:.2f})", gripper=round(g, 3))
-    cur, rot = tcp_now(ctx, obs, arm)
-    rel = P + UP * h
-    above = P + UP * (h + cfg.place_clear_m)
-    pts = []
-    if cur[2] < above[2] - 0.02:                              # 先竖直抬到安全高度再平移
-        pts.append(np.array([cur[0], cur[1], above[2]]))
-    pts.append(above)
-    obs = yield from line_moves(ctx, obs, arm, pts, rot, "move above the place point")
-    check_arrival(ctx, obs, arm, above, rot, "move above the place point", tol_m=cfg.track_tol_m * 1.5)
-    obs = yield from line_moves(ctx, obs, arm, [rel], rot, "lower")
-    # 东西碰到台面停在差几厘米处是正常的（12-01 K02 L0：橘子落到桌面，差 4 cm）；差得更多才算被挡、不松手
-    check_arrival(ctx, obs, arm, rel, rot, "lower", tol_m=cfg.contact_tol_m, tol_deg=cfg.track_tol_deg)
-    obs = yield set_grip(ctx, obs, arm, cfg.gripper_open)
-    obs = yield from line_moves(ctx, obs, arm, [rel + UP * cfg.place_clear_m], rot, "withdraw")
-    return {}
-
-
-def skill_release(ctx, R: dict):
-    obs = yield
-    yield set_grip(ctx, obs, R["arm"], ctx.cfg.gripper_open)
-    return {}
-
-
-def skill_retract(ctx, R: dict):
-    """retract：空手的臂关节插值回安全姿态（retract_joints）；拿着东西的臂保持夹爪姿态、先竖直抬、再收到身前的搬运位
-    （carry_tcp，在底盘投影上方，导航不会因为东西伸出去而拒绝）。"""
-    cfg = ctx.cfg
-    obs = yield
-    arms = list(ARMS) if R["arm"] == "both" else [R["arm"]]
-    held = [a for a in arms if not cfg.is_open(grip_value(ctx, obs, a)) and not cfg.is_empty(grip_value(ctx, obs, a))]
-    free = [a for a in arms if a not in held]
-    for a in held:
-        cur, rot = tcp_now(ctx, obs, a)
-        carry = np.asarray(cfg.carry_tcp[a], float)
-        pts = ([np.array([cur[0], cur[1], carry[2]])] if cur[2] < carry[2] - 0.02 else []) + [carry]
-        obs = yield from line_moves(ctx, obs, a, pts, rot, "carry pose")
-    if free:
-        obs = yield ctx.joint_chunk(obs, {a: cfg.retract_joints[a] for a in free}, cfg.retract_s)
-    return {"carry": held} if held else {}
-
-
-def skill_look_at(ctx, R: dict):
-    obs = yield
-    yaw = R["waist_yaw"]
-    try:
-        ch = ctx.compile(obs, [{"waist_yaw": yaw}])
-    except SkillFailure as e:
-        raise SkillFailure("out_of_range", f"look_at: {e.message}")
-    obs = yield ch
-    return {"waist_yaw_rad": round(yaw, 3)}
 
 
 # ---------------------------------------------------------------------- open_articulated
@@ -596,193 +426,7 @@ def _signed_angle(v0, v1, axis) -> float:
     return math.atan2(float(np.cross(v0, v1) @ axis), float(v0 @ v1))
 
 
-def skill_open_articulated(ctx, R: dict):
-    """open_articulated：抓把手 → 沿估计的圆弧（或直线，抽屉）一步步拉，每步按手实际走到哪更新转轴半径 → 到目标角度松手后退。
-    转轴半径和方向不给真值：先验来自深度图找门边，之后用拉动反馈修正。拉的方向错了门拉不动 / 手滑脱，返回失败，由模型改方向重试。"""
-    cfg, arm = ctx.cfg, R["arm"]
-    geo = R["door"]
-    n = geo["n"]
-    z_g = -n
-    fingers = "horizontal" if R["direction"] in ("left", "right") else "vertical"
-    rot0 = grasp_rotation(z_g, R["p"], fingers=fingers)
-    G0 = R["p"] + z_g * cfg.door_handle_insert_m
-    obs = yield
-    pre = G0 - z_g * cfg.pregrasp_m
-    near = G0 - z_g * 0.04
-    planned = None
-    if getattr(ctx, "planner", None) is not None:
-        # 照参考解：多初值逆解 + 肘部 / 限位约束，把手 → 贴近点 → 预抓取点整条反解，再从当前姿态进入（途中不下探）。
-        # 左手开门时肘部离躯干常不到 17 cm（这条约束是右臂抓橘子时定的），解不出就退回逐段末端直线移动
-        try:
-            planned = plan_reach(ctx, obs, arm, G0, [rot0, flip180(rot0)], [near, pre], pre[2], "pre-grasp the handle",
-                                 elbow_min_y=cfg.door_elbow_min_y)
-        except SkillFailure:
-            planned = None
-    if planned is not None:
-        rot0, approach, path = planned
-        for ch in rows_chunks(ctx, obs, arm, approach, cfg.joint_row_s, cfg.gripper_open):
-            obs = yield ch
-        for ch in rows_chunks(ctx, obs, arm, path, cfg.cart_row_s):
-            obs = yield ch
-    else:
-        ch, rot0 = compile_move(ctx, obs, arm, pre, rot0, grip=cfg.gripper_open, what="pre-grasp the handle")
-        obs = yield ch
-        check_arrival(ctx, obs, arm, pre, rot0, "pre-grasp the handle")
-        ch, rot0 = compile_move(ctx, obs, arm, near, rot0, slow=True, allow_flip=False, what="align with the handle")
-        obs = yield ch
-        ch, rot0 = compile_move(ctx, obs, arm, G0, rot0, slow=True, allow_flip=False, what="reach the handle")
-        obs = yield ch
-    # 最后贴上把手时指尖会碰到门面 / 把手，停在差几厘米处是正常的：放宽到 6 cm，抓没抓住由合爪后的开合判断
-    check_arrival(ctx, obs, arm, G0, rot0, "reach the handle", tol_m=ctx.cfg.contact_tol_m, tol_deg=ctx.cfg.track_tol_deg)
-    obs = yield set_grip(ctx, obs, arm, cfg.gripper_closed)
-    g = grip_value(ctx, obs, arm)
-    if cfg.is_empty(g):
-        raise SkillFailure("closed_empty", f"the {arm} gripper closed on nothing: the handle was not between the fingers",
-                           gripper=round(g, 3))
-    T0, _ = tcp_now(ctx, obs, arm)                                 # 抓住时夹爪中心的实测位置（圆弧起点）
-    target = math.radians(R["target_deg"])
-    hist = []
-    if R["direction"] == "pull":                                   # 抽屉：沿法向直拉
-        pulled, stall = 0.0, 0
-        for it in range(cfg.door_max_iters):
-            goal = T0 + n * min(R["pull_m"], pulled + cfg.drawer_step_m)
-            ch, _ = compile_move(ctx, obs, arm, goal, rot0, slow=True, allow_flip=False, what="pull")
-            obs = yield ch
-            p, _ = tcp_now(ctx, obs, arm)
-            g = grip_value(ctx, obs, arm)
-            if cfg.is_empty(g):
-                raise SkillFailure("slipped", f"the handle slipped out of the {arm} gripper after {pulled * 100:.0f} cm",
-                                   pulled_m=round(pulled, 3))
-            new = float((p - T0) @ n)
-            stall = stall + 1 if new - pulled < 0.005 else 0
-            pulled = max(pulled, new)
-            hist.append(round(pulled, 3))
-            if stall >= cfg.door_stall_iters:
-                raise SkillFailure("blocked" if pulled < 0.02 else "no_progress",
-                                   f"the handle does not move when pulled straight out (moved {pulled * 100:.0f} cm)",
-                                   pulled_m=round(pulled, 3))
-            if pulled >= R["pull_m"] - 0.01:
-                break
-        final_rot = rot0
-    else:
-        d, a = geo["d"], geo["a"]
-        e = float((T0 - R["p"]) @ n) + float(geo.get("plane_offset_m", 0.0))     # 夹爪中心在门面前多远（门面 = 深度拟合平面）
-        A = T0 - n * e                                             # 夹爪中心在门面上的投影
-        r = geo["r"]
-
-        def hinge(rr):
-            return A + d * rr
-
-        def sign_for(H):
-            v0 = T0 - H
-            test = axis_angle(a, 0.05) @ v0 - v0
-            return 1.0 if test @ n > 0 else -1.0
-
-        s = sign_for(hinge(r))
-        theta_act, best, stall = 0.0, 0.0, 0
-        rot = rot0
-        for it in range(cfg.door_max_iters):
-            H = hinge(r)
-            th_cmd = min(target + math.radians(5), theta_act + math.radians(cfg.door_step_deg))
-            Rm = axis_angle(a, s * th_cmd)
-            goal = H + Rm @ (T0 - H)
-            rot = Rm @ rot0
-            try:
-                ch, _ = compile_move(ctx, obs, arm, goal, rot, slow=True, allow_flip=False, what="pull along the arc")
-            except SkillFailure as ex:
-                raise SkillFailure("ik_unreachable", f"pulling the door: the {arm} arm cannot follow the arc beyond about "
-                                   f"{math.degrees(theta_act):.0f} deg from here", angle_deg=round(math.degrees(theta_act), 1),
-                                   detail=ex.message)
-            obs = yield ch
-            p, _ = tcp_now(ctx, obs, arm)
-            g = grip_value(ctx, obs, arm)
-            # 用手实际走到哪修正半径：|p − H(r)| = |T0 − H(r)|，H 在 A + r·d 上 → r = (|p'|² − e²) / (2 p'·d)，p' = p − A 去掉沿轴分量
-            pp = p - A
-            pp = pp - (pp @ a) * a
-            den = 2 * float(pp @ d)
-            if den > 0.02:
-                r_new = (float(pp @ pp) - e * e) / den
-                lo, hi = cfg.door_radius_range_m
-                if lo <= r_new <= hi:
-                    r = 0.5 * r + 0.5 * r_new
-            H = hinge(r)
-            theta_act = s * _signed_angle(T0 - H, p - H, a)
-            hist.append({"cmd_deg": round(math.degrees(th_cmd), 1), "est_deg": round(math.degrees(theta_act), 1),
-                         "r": round(r, 3), "grip": round(g, 3)})
-            if cfg.is_empty(g):
-                raise SkillFailure("slipped", f"the handle slipped out of the {arm} gripper while pulling "
-                                   f"(after about {math.degrees(max(theta_act, 0)):.0f} deg of hand travel)", trace=hist)
-            err = float(np.linalg.norm(p - goal))
-            if err > 2 * cfg.track_tol_m:
-                raise SkillFailure("blocked", "the handle does not move along that arc (it resists the pull)"
-                                   if theta_act < math.radians(6) else
-                                   f"the pull was blocked after about {math.degrees(theta_act):.0f} deg of hand travel",
-                                   error_m=round(err, 3), trace=hist)
-            stall = stall + 1 if theta_act - best < math.radians(1.5) else 0
-            best = max(best, theta_act)
-            if stall >= cfg.door_stall_iters:
-                raise SkillFailure("no_progress", "the pull stopped making progress", trace=hist)
-            if theta_act >= target - math.radians(3):
-                break
-        final_rot = rot
-    obs = yield set_grip(ctx, obs, arm, cfg.gripper_open)
-    p, _ = tcp_now(ctx, obs, arm)
-    back = p - final_rot[:, 2] * cfg.retreat_m
-    try:
-        ch, _ = compile_move(ctx, obs, arm, back, final_rot, slow=True, allow_flip=False, what="back off")
-        obs = yield ch
-    except SkillFailure:
-        pass                                                         # 退不出去不算技能失败：手已松开
-    # 不报门的角度（技能不判成功），只报手做了多少步
-    return {"pull_steps": len(hist), "radius_estimate_m": round(geo.get("r", 0.0), 3) if R["direction"] != "pull" else None,
-            "normal_source": geo["normal_source"], "radius_source": geo.get("radius_source")}
-
-
 # ---------------------------------------------------------------------- push_cart
-def skill_push_cart(ctx, R: dict):
-    """push_cart：手里握着车把（至少一只手合着、没合空），底盘和手臂一起走到目标（先转向、再直走、最后转到终点朝向；
-    每段按定位闭环）。途中车被挡（底盘走不动）或手松了 → 失败。"""
-    cfg = ctx.cfg
-    goal = R["goal_world"]
-    obs = yield
-    holding = [a for a in ARMS if not cfg.is_open(grip_value(ctx, obs, a)) and not cfg.is_empty(grip_value(ctx, obs, a))]
-    if not holding:
-        raise SkillFailure("not_holding", "push_cart needs the cart handle grasped first (no gripper is holding anything)")
-    stall = 0
-    for it in range(cfg.cart_max_iters):
-        pose = ctx.pose_world()
-        if pose is None:
-            raise SkillFailure("no_localization", "base pose unavailable")
-        x, y, yaw = pose
-        dx, dy = goal[0] - x, goal[1] - y
-        dist = math.hypot(dx, dy)
-        fyaw = goal[2] if goal[2] is not None else yaw
-        if dist < cfg.cart_tol_m and abs(_wrap(fyaw - yaw)) < math.radians(cfg.cart_tol_deg):
-            return {"iterations": it, "remaining_m": round(dist, 3)}
-        heading = math.atan2(dy, dx)
-        if dist >= cfg.cart_tol_m and abs(_wrap(heading - yaw)) > math.radians(cfg.cart_tol_deg):
-            dyaw = _clip(_wrap(heading - yaw), math.radians(cfg.cart_step_deg))
-            delta = [0.0, 0.0, dyaw]
-        elif dist >= cfg.cart_tol_m:
-            step = min(dist, cfg.cart_step_m)
-            delta = [step * math.cos(heading - yaw), step * math.sin(heading - yaw), 0.0]
-        else:
-            delta = [0.0, 0.0, _clip(_wrap(fyaw - yaw), math.radians(cfg.cart_step_deg))]
-        dur = max(cfg.min_move_s, math.hypot(delta[0], delta[1]) / cfg.cart_speed_m_s + abs(delta[2]) / 0.4)
-        obs = yield ctx.base_chunk(obs, delta, dur)
-        after = ctx.pose_world()
-        moved = math.hypot(after[0] - x, after[1] - y) + 0.3 * abs(_wrap(after[2] - yaw))
-        want = math.hypot(delta[0], delta[1]) + 0.3 * abs(delta[2])
-        stall = stall + 1 if moved < 0.3 * want else 0
-        if stall >= 2:
-            raise SkillFailure("blocked", "the cart (or the base) is blocked: the base did not move as commanded",
-                               remaining_m=round(math.hypot(goal[0] - after[0], goal[1] - after[1]), 3))
-        for a in holding:
-            if cfg.is_empty(grip_value(ctx, obs, a)) or cfg.is_open(grip_value(ctx, obs, a)):
-                raise SkillFailure("slipped", f"the {a} gripper lost the cart handle")
-    raise SkillFailure("no_progress", "push_cart did not reach the goal within its step budget")
-
-
 def _wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
@@ -791,98 +435,7 @@ def _clip(v, m):
     return max(-m, min(m, v))
 
 
-GENERATORS: dict[str, Callable] = {
-    "grasp": skill_grasp, "place": skill_place, "open_articulated": skill_open_articulated, "look_at": skill_look_at,
-    "push_cart": skill_push_cart, "release": skill_release, "retract": skill_retract,
-}
-
-
-# ====================================================================== 决策时：参数 → 解析好的参数
-def resolve(ctx, obs, name: str, args: Any) -> dict:
-    """模型给的参数在“它看到的那一帧”上解析成 base_link 量（像素反投影、门几何）。不合法 / 没深度 → SkillFailure。"""
-    if name not in GENERATORS:
-        raise SkillFailure("invalid_args", f"unknown skill {name!r}")
-    if args is None:
-        args = {}
-    if not isinstance(args, dict):
-        raise SkillFailure("invalid_args", f"{name} arguments must be an object")
-    allowed = ALLOWED_ARGS[name]
-    extra = set(args) - allowed
-    if extra:
-        raise SkillFailure("invalid_args", f"{name} does not accept {sorted(extra)}; allowed: {sorted(allowed)}")
-    cfg = ctx.cfg
-    if name == "grasp":
-        pt = resolve_point(ctx, obs, args.get("point"), "point")
-        p = pt["p"]
-        arm = _arm(args.get("arm"), "left" if p[1] > 0 else "right")
-        ap = args.get("approach", "top")
-        z = _approach_vec(ap, p)
-        rot = grasp_rotation(z, p, _num(args.get("finger_yaw_deg", 0.0), "finger_yaw_deg"), args.get("fingers", "horizontal"))
-        ins = _num(args.get("insert_m", cfg.grasp_insert_m), "insert_m")
-        if not -0.05 <= ins <= 0.08:
-            raise SkillFailure("invalid_args", "insert_m must be within [-0.05, 0.08] m")
-        return {"arm": arm, "p": p, "tcp": p + rot[:, 2] * ins, "rot": rot, "yaw_given": "finger_yaw_deg" in args,
-                "approach_name": ap if isinstance(ap, str) else "vector", "_point": pt}
-    if name == "place":
-        pt = resolve_point(ctx, obs, args.get("point"), "point")
-        h = _num(args.get("release_height_m", 0.08), "release_height_m")
-        if not 0.0 <= h <= 0.4:
-            raise SkillFailure("invalid_args", "release_height_m must be within [0, 0.4] m")
-        arm = _arm(args.get("arm"), _holding_arm(ctx, obs) or ("left" if pt["p"][1] > 0 else "right"))
-        return {"arm": arm, "p": pt["p"], "release_height_m": h, "_point": pt}
-    if name == "open_articulated":
-        direction = args.get("direction")
-        if direction not in ("left", "right", "up", "down", "pull"):
-            raise SkillFailure("invalid_args", "direction must be left, right, up, down or pull")
-        pt = resolve_point(ctx, obs, args.get("handle"), "handle")
-        arm = _arm(args.get("arm"), "left" if pt["p"][1] > 0 else "right")
-        tdeg = _num(args.get("target_deg", 90.0), "target_deg")
-        if not 5 <= tdeg <= 120:
-            raise SkillFailure("invalid_args", "target_deg must be within [5, 120]")
-        pull_m = _num(args.get("pull_m", 0.25), "pull_m")
-        geo = door_geometry(ctx, obs, pt, direction)
-        return {"arm": arm, "p": pt["p"], "direction": direction, "target_deg": tdeg, "pull_m": pull_m, "door": geo,
-                "_point": pt}
-    if name == "look_at":
-        if "yaw_deg" in args:
-            yaw = math.radians(_num(args["yaw_deg"], "yaw_deg"))
-        else:
-            pt = resolve_point(ctx, obs, args.get("point"), "point")
-            yaw = math.atan2(pt["p"][1], pt["p"][0])
-        lo, hi = ctx.waist_limits()
-        if not lo <= yaw <= hi:
-            raise SkillFailure("out_of_range", f"look_at: waist yaw {math.degrees(yaw):.0f} deg is outside the joint range "
-                               f"[{math.degrees(lo):.0f}, {math.degrees(hi):.0f}] deg")
-        return {"waist_yaw": yaw}
-    if name == "push_cart":
-        if "goal" not in args:
-            raise SkillFailure("invalid_args", "push_cart needs goal (a place name or [forward_m, left_m, yaw_rad])")
-        try:
-            gw, label = ctx.resolve_goal(args["goal"])
-        except SkillFailure:
-            raise
-        except Exception as e:                                  # 导航模块的 ContractError 等
-            raise SkillFailure("invalid_args", f"push_cart goal: {e}")
-        return {"goal_world": gw, "goal_label": label}
-    if name in ("release", "retract"):
-        a = args.get("arm", "both")
-        if a not in ("left", "right", "both"):
-            raise SkillFailure("invalid_args", "arm must be left, right or both")
-        return {"arm": a}
-    raise SkillFailure("invalid_args", name)
-
-
-ALLOWED_ARGS = {
-    "grasp": {"arm", "point", "approach", "finger_yaw_deg", "fingers", "insert_m"},
-    "place": {"arm", "point", "release_height_m"},
-    "open_articulated": {"arm", "handle", "direction", "target_deg", "pull_m"},
-    "look_at": {"point", "yaw_deg"},
-    "push_cart": {"goal"},
-    "release": {"arm"},
-    "retract": {"arm"},
-}
-
-
+# ====================================================================== 小工具
 def _holding_arm(ctx, obs) -> Optional[str]:
     for a in ARMS:
         g = grip_value(ctx, obs, a)
@@ -908,41 +461,6 @@ def public(resolved: dict) -> dict:
         else:
             out[k] = v
     return out
-
-
-class SkillJob:
-    """一次技能调用：生成器驱动，next_chunk(obs) 给下一块动作，结束后 result 有 status / reason。"""
-
-    def __init__(self, name: str, ctx, resolved: dict, args: dict, gt_used: Optional[list] = None):
-        self.name, self.ctx, self.resolved, self.args = name, ctx, resolved, args
-        self.gt_used = gt_used or []
-        self.gen = GENERATORS[name](ctx, resolved)
-        self.started = False
-        self.done = False
-        self.result: Optional[dict] = None
-        self.chunks = 0
-
-    def fail_now(self, f: SkillFailure):
-        self.done = True
-        self.result = {"result": "failed", "reason": f.reason, "message": f.message, **_clean(f.details)}
-
-    def next_chunk(self, obs):
-        if self.done:
-            return None
-        try:
-            if not self.started:
-                self.started = True
-                next(self.gen)
-            ch = self.gen.send(obs)
-        except StopIteration as stop:
-            self.done = True
-            self.result = {"result": "executed", **_clean(stop.value or {})}
-            return None
-        except SkillFailure as f:
-            self.fail_now(f)
-            return None
-        self.chunks += 1
-        return ch
 
 
 def _clean(d: dict) -> dict:

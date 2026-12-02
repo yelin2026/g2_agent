@@ -87,7 +87,9 @@ class ArmPlanner:
             q = seg[-1]
         return out
 
-    def interp(self, q0, q1, side, max_dq=0.06) -> list:
+    def interp(self, q0, q1, side, max_dq=0.06, floor_z=None) -> list:
+        """关节插值。floor_z：手途中不能低于的绝对高度上限（给了时下探门限取 min(端点 − 2 cm, floor_z)：
+        离台面还很远的小下探不算，12-02 K02 L0/L1 手在 0.94 m 下探 1–5 mm 就判不过，台面在 0.79 m）。"""
         q0, q1 = np.asarray(q0, float), np.asarray(q1, float)
         n = max(1, math.ceil(float(np.abs(q1 - q0).max()) / max_dq))
         out = [list(q0 + (q1 - q0) * k / n) for k in range(1, n + 1)]
@@ -96,6 +98,8 @@ class ArmPlanner:
             z0, z1 = self.tcp_z(list(q0), side), self.tcp_z(list(q1), side)
             if z0 is not None and z1 is not None:
                 floor = min(z0, z1) - 0.02
+                if floor_z is not None:
+                    floor = min(floor, floor_z)
         for q in out:
             y = self.elbow(q, side)
             if y is not None and (y if side == "left" else -y) < self.elbow_min_y - 0.05:   # 途中放宽 5 cm
@@ -107,18 +111,78 @@ class ArmPlanner:
                     raise PlanError(f"hand dips to z {z:.3f} m during the joint move (floor {floor:.3f})")
         return out
 
-    def entry(self, home, q_target, cur_tcp, cur_rot, lift_to_z, side) -> list:
-        """从当前姿态进到 q_target：先试直接关节插值；途中下探 / 肘部内收就先把手竖直抬到 lift_to_z 再插值。"""
+    def entry(self, home, q_target, cur_tcp, cur_rot, lift_to_z, side, extra_lift=0.05, floor_z=None) -> list:
+        """从当前姿态进到 q_target：先试直接关节插值；途中下探 / 肘部内收就先把手竖直抬起再插值
+        （抬到 lift_to_z；手已经比它高时再往上抬 extra_lift。12-02 K02 L1：手已在高处、插值只下探 0–6 mm 就判不过，没有退路）。"""
         try:
-            return self.interp(home, q_target, side)
+            return self.interp(home, q_target, side, floor_z=floor_z)
         except PlanError as first:
-            if cur_tcp[2] >= lift_to_z - 0.01:
-                raise
-            up = self.march(home, cur_tcp, cur_rot, np.array([cur_tcp[0], cur_tcp[1], lift_to_z]), cur_rot, side)
+            top = max(lift_to_z, cur_tcp[2] + extra_lift)
             try:
-                return up + self.interp(up[-1], q_target, side)
+                up = self.march(home, cur_tcp, cur_rot, np.array([cur_tcp[0], cur_tcp[1], top]), cur_rot, side)
+            except PlanError as e:
+                raise PlanError(f"{first}; lifting first: {e}")
+            try:
+                return up + self.interp(up[-1], q_target, side, floor_z=floor_z)
             except PlanError as e:
                 raise PlanError(f"{first}; after lifting: {e}")
+
+    def plan_poses(self, poses, anchor, home, side, cur_tcp, cur_rot, lift_to_z, n=60, floor_z=None) -> dict:
+        """一串原子操作的联合规划（MoveIt Task Constructor 式；K02 参考解的推广）：poses = [(夹爪中心, 姿态), …] 依次经过。
+        在 anchor（最受约束的那个位姿，一般是接触点）上多初值求解，往前反解到 poses[0]、往后正解到最后，整串都满足约束
+        （肘部朝外、关节余量）的分支里，按 poses[0] 离 home 的关节距离从近到远试“从当前姿态进入”。
+        返回 {"entry": 进入关节点列, "segments": [poses[j] → poses[j+1] 的关节点列…], "cost"}；都不行抛 PlanError。"""
+        s = self.sl(side)
+        seeds = [list(home)]
+        for _ in range(n):
+            q = list(home)
+            q[s] = [self.rng.uniform(lo + 0.05, hi - 0.05) for lo, hi in self.limits[s]]
+            seeds.append(q)
+        pa, Ra = poses[anchor]
+        cands, seen, errs = [], set(), []
+        for seed in seeds:
+            try:
+                qa = self.solve(pa, Ra, seed, side)
+            except PlanError as e:
+                errs.append(str(e)[:80])
+                continue
+            key = tuple(round(v, 1) for v in qa[s])
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                qpose = {anchor: qa}
+                back = []                                   # back[m]：anchor-m → anchor-m-1
+                q = qa
+                for j in range(anchor, 0, -1):
+                    seg = self.march(q, *poses[j], *poses[j - 1], side)
+                    back.append(seg)
+                    q = seg[-1]
+                    qpose[j - 1] = q
+                segs = [None] * (len(poses) - 1)
+                for j in range(anchor):                     # 反解段倒过来 = poses[j] → poses[j+1]
+                    seg = back[anchor - 1 - j]
+                    segs[j] = list(reversed(seg))[1:] + [qpose[j + 1]]
+                q = qa
+                for j in range(anchor, len(poses) - 1):
+                    seg = self.march(q, *poses[j], *poses[j + 1], side)
+                    segs[j] = seg
+                    q = seg[-1]
+            except PlanError as e:
+                errs.append(str(e)[:80])
+                continue
+            cost = max(abs(a - b) for a, b in zip(qpose[0][s], list(home)[s]))
+            cands.append((cost, qpose[0], segs))
+        cands.sort(key=lambda c: c[0])
+        for cost, q0, segs in cands:
+            try:
+                entry = self.entry(home, q0, cur_tcp, cur_rot, lift_to_z, side, floor_z=floor_z)
+            except PlanError as e:
+                errs.append(str(e)[:80])
+                continue
+            return {"entry": entry, "segments": segs, "cost": cost}
+        raise PlanError(f"{len(cands)} candidate arm configurations, none works for the whole sequence"
+                        + (f" ({errs[-1]})" if errs else ""))
 
     def branches(self, g, rot, back_pts, home, side, n=60) -> list:
         """目标 g 的逆解分支：随机初值求解，留下满足约束、且能沿 back_pts（g → 预抓取 …）连续解出的。
