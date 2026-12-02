@@ -1,0 +1,355 @@
+{
+ "execution": {
+  "allowed_modes": [
+   "motion"
+  ],
+  "body_execute_steps": 50,
+  "complete_hold_steps": 1000,
+  "execute_steps": 45,
+  "history": {
+   "interval": 1,
+   "last_n": 1,
+   "resolution": {
+    "hand_left": [
+     640,
+     528
+    ],
+    "head": [
+     640,
+     400
+    ]
+   }
+  },
+  "max_motion_continuations": 0,
+  "max_replans": 2,
+  "memory_size": 12,
+  "mode": "motion",
+  "motion_frame": "base_link",
+  "motion_frame_axes": [
+   "forward",
+   "left",
+   "up"
+  ],
+  "need_depth": true,
+  "retry_ik_exhaustion": true,
+  "terminal_on_planning_exhaustion": false
+ },
+ "logging": {
+  "format": "text"
+ },
+ "motion": {
+  "min_duration_s": 0.0,
+  "min_gripper_duration_s": 0.0,
+  "speed_fraction": 1.0,
+  "target_hold_s": 0.0
+ },
+ "motion_backend": {
+  "accept_rotation_rad": 0.02,
+  "accept_translation_m": 0.01,
+  "frame": "base_link",
+  "left_link": "arm_l_end_link",
+  "path": "../geniesim_benchmark/src/geniesim_benchmark/app/robot_cfg/G2_crsB_90D/G2_crsB_90D.urdf",
+  "right_link": "arm_r_end_link",
+  "type": "urdf_joint",
+  "waist_settle_s": 1.5,
+  "waist_yaw_joint": "idx05_body_joint5",
+  "base_control": {
+   "max_translation_m": 1.5,
+   "max_rotation_rad": 3.14159,
+   "linear_speed_m_s": 0.5,
+   "angular_speed_rad_s": 0.8,
+   "min_duration_s": 1.0,
+   "settle_s": 1.0
+  }
+ },
+ "planner": {
+  "type": "scripted",
+  "decisions": [
+   {
+    "mode": "motion",
+    "instruction": "wait",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "duration_s": 1.0
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "crouch and lean",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "set_posture": {
+        "height": "low",
+        "lean_deg": 15
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "stand back",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "set_posture": {
+        "height": "normal"
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "half close both grippers",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "set_gripper": {
+        "arm": "both",
+        "closure": 0.5
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "open both",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "open_gripper": {
+        "arm": "both"
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "both hands reach",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "both_arms": {
+        "left": {
+         "reach": {
+          "point": {
+           "base": [
+            0.45,
+            0.25,
+            1.2
+           ]
+          },
+          "approach": "top"
+         }
+        },
+        "right": {
+         "reach": {
+          "point": {
+           "base": [
+            0.45,
+            -0.25,
+            1.2
+           ]
+          },
+          "approach": "top"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "both hands lift",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "both_arms": {
+        "left": {
+         "move_hand": {
+          "direction": "up",
+          "distance_m": 0.05
+         }
+        },
+        "right": {
+         "move_hand": {
+          "direction": "up",
+          "distance_m": 0.05
+         }
+        }
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "wipe in the air",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "wipe": {
+        "arm": "right",
+        "size_m": [
+         0.1,
+         0.06
+        ],
+        "passes": 2,
+        "press_m": 0.0
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "retract",
+    "reason": "new-skill smoke script (no ground truth)",
+    "motion": {
+     "frame": "base_link",
+     "waypoints": [
+      {
+       "retract": {
+        "arm": "both"
+       }
+      }
+     ]
+    },
+    "success_condition": "skill finished",
+    "status": "continue"
+   },
+   {
+    "mode": "motion",
+    "instruction": "done",
+    "reason": "smoke finished",
+    "motion": null,
+    "success_condition": "judge",
+    "status": "complete"
+   }
+  ]
+ },
+ "ranked_motion_candidate_count": 5,
+ "ranked_motion_candidates": false,
+ "robot": {
+  "body_joints": [
+   "idx01_body_joint1",
+   "idx02_body_joint2",
+   "idx03_body_joint3",
+   "idx04_body_joint4",
+   "idx05_body_joint5"
+  ],
+  "body_limits": [
+   [
+    -1.06,
+    0.0
+   ],
+   [
+    0.0,
+    2.65
+   ],
+   [
+    -1.91,
+    1.57
+   ],
+   [
+    -0.43,
+    0.43
+   ],
+   [
+    -3.05,
+    3.05
+   ]
+  ],
+  "body_speed_limits": [
+   1.0,
+   1.0,
+   1.0,
+   1.0,
+   1000.0
+  ],
+  "dt_s": 0.03333333333333333,
+  "enforce_speed_limits": false,
+  "gripper_bounds": [
+   [
+    -0.91,
+    0.0
+   ],
+   [
+    -0.91,
+    0.0
+   ]
+  ],
+  "left_joints": [
+   "idx21_arm_l_joint1",
+   "idx22_arm_l_joint2",
+   "idx23_arm_l_joint3",
+   "idx24_arm_l_joint4",
+   "idx25_arm_l_joint5",
+   "idx26_arm_l_joint6",
+   "idx27_arm_l_joint7"
+  ],
+  "max_chunk_steps": 256,
+  "right_joints": [
+   "idx61_arm_r_joint1",
+   "idx62_arm_r_joint2",
+   "idx63_arm_r_joint3",
+   "idx64_arm_r_joint4",
+   "idx65_arm_r_joint5",
+   "idx66_arm_r_joint6",
+   "idx67_arm_r_joint7"
+  ],
+  "robot_type": "g2a_sim",
+  "supports_eef": true
+ },
+ "server": {
+  "host": "127.0.0.1",
+  "port": 18999
+ },
+ "simulator_codec": {
+  "left_link": "arm_l_end_link",
+  "path": "../geniesim_benchmark/src/geniesim_benchmark/app/robot_cfg/G2_crsB_90D/G2_crsB_90D.urdf",
+  "right_link": "arm_r_end_link",
+  "type": "corobot_ik_frame"
+ },
+ "version": 1
+}
