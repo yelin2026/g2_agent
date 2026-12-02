@@ -166,6 +166,7 @@ def test_retract_carry_look_at_shake_and_both_hands():
 def test_push_base():
     w = World()
     w.grip_meas = [-0.6, -0.6]
+    w.grip_cmd = [-0.91, -0.91]
     ctx = FakeCtx(w)
     job = run_seq(ctx, w, [("push_base", {"goal": (1.0, 0.5, 0.0)})])
     assert job.result["result"] == "executed", job.result
@@ -325,3 +326,13 @@ def test_retract_reports_blocked_free_arm():
     ctx = PlannedCtx(w)
     job = run_seq(ctx, w, [("retract", {"arm": "left"})], planned=True)   # 假仿真不动关节：没收回来
     assert job.result["reason"] == "blocked"
+
+
+def test_holding_uses_command_not_just_measured_opening():
+    w = World()
+    ctx = FakeCtx(w)
+    w.grip_cmd, w.grip_meas = [0.0, -0.91], [0.0, -0.001]            # 右手指令合着、夹着粗东西读数接近全开：算握着
+    assert A.holding(ctx, w.obs(), "right")
+    assert not A.holding(ctx, w.obs(), "left")                         # 指令张开：没握
+    w.grip_meas = [0.0, -0.91]                                         # 合到底：空的
+    assert not A.holding(ctx, w.obs(), "right")

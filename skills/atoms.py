@@ -27,7 +27,7 @@ from typing import Any, Callable, Optional
 import numpy as np
 
 from .geometry import UP, axis_angle, end_pose_for_tcp, rotation_angle, surface_normal, unit
-from .library import (ARMS, SkillFailure, _approach_vec, _arm, _clean, _clip, _DepthCam, _holding_arm, _num,
+from .library import (ARMS, SkillFailure, is_holding, _approach_vec, _arm, _clean, _clip, _DepthCam, _holding_arm, _num,
                       _signed_angle, _wrap, check_arrival, compile_move, door_geometry, flip180, grasp_rotation,
                       grip_value, line_moves, public, resolve_point, rows_chunks, set_grip, tcp_now)
 
@@ -86,8 +86,7 @@ def _pose(ctx):
 
 
 def holding(ctx, obs, arm) -> bool:
-    g = grip_value(ctx, obs, arm)
-    return not ctx.cfg.is_open(g) and not ctx.cfg.is_empty(g)
+    return is_holding(ctx, obs, arm)
 
 
 # ====================================================================== 参数解析（决策时，用模型看到的那一帧）
@@ -719,7 +718,8 @@ def atom_pull_arc(ctx, R, job, obs):
 
 
 def atom_retract(ctx, R, job, obs):
-    """空手的臂关节插值回安全姿态；拿着东西的臂保持夹爪姿态、先竖直抬、再收到身前的搬运位（导航不会因为东西伸出去而拒绝）。"""
+    """空手的臂关节插值回安全姿态（另一只手拿着东西时收到导航姿态，两臂都在底盘投影里）；拿着东西的臂保持夹爪姿态、
+    先竖直抬、再收到身前的搬运位（导航不会因为东西伸出去而拒绝）。"""
     cfg = ctx.cfg
     arms = list(ARMS) if R["arm"] == "both" else [R["arm"]]
     held = [a for a in arms if holding(ctx, obs, a)]
@@ -737,15 +737,17 @@ def atom_retract(ctx, R, job, obs):
             obs = yield ch
         except SkillFailure:
             pass
+    carrying = any(holding(ctx, obs, a) for a in ARMS)
+    goal = cfg.carry_free_arm_joints if carrying else cfg.retract_joints
     if free:
-        obs = yield ctx.joint_chunk(obs, {a: cfg.retract_joints[a] for a in free}, cfg.retract_s)
+        obs = yield ctx.joint_chunk(obs, {a: goal[a] for a in free}, cfg.retract_s)
         q14 = getattr(ctx, "q14", None)
         if q14 is not None:                                        # 到没到（12-02 K02 L0：左臂回收时顶在微波炉上没收回来）
             q = q14(obs)
             n = len(cfg.retract_joints["left"])
             for a in free:
                 qa = q[:n] if a == "left" else q[n:2 * n]
-                err = max(abs(x - y) for x, y in zip(qa, cfg.retract_joints[a]))
+                err = max(abs(x - y) for x, y in zip(qa, goal[a]))
                 if err > cfg.retract_tol_rad:
                     raise SkillFailure("blocked", f"retract: the {a} arm stopped {math.degrees(err):.0f} deg (joint) short "
                                        "of its retracted pose", joint_error_rad=round(err, 3))

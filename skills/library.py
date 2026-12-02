@@ -74,6 +74,11 @@ class SkillConfig:
                  -0.2202215732473698, 0.004033890103143022, 0.0007744206133841417],
         "right": [-1.7281721695666301, -1.4470093667433506, 1.6010198229527115, -1.79933501637105,
                   0.2221582239920755, -0.001358531735271221, -0.0006869357715750387]})
+    # 另一只手拿着东西时，空手收到导航姿态（tools/nav/a2a_nav_serve.py NAV_TUCK，两臂都在底盘投影里）：收回姿态的左手在身前
+    # 0.62 m，带东西导航的外形半径到 0.80 m，找不到路（12-02 K02 L0/L2 no_path、L3 被挡）
+    carry_free_arm_joints: dict = field(default_factory=lambda: {
+        "left": [2.699052, -1.449331, -1.483798, -1.905969, -1.657605, -0.121615, -1.239675],
+        "right": [-2.699002, -1.448731, 1.483238, -1.905969, 1.657993, -0.122322, 1.239733]})
     retract_s: float = 2.5
     carry_tcp: dict = field(default_factory=lambda: {"left": [0.30, 0.12, 1.12], "right": [0.30, -0.12, 1.12]})
     cart_step_m: float = 0.25
@@ -444,10 +449,19 @@ def _clip(v, m):
 
 
 # ====================================================================== 小工具
+def is_holding(ctx, obs, arm) -> bool:
+    """手里有没有东西 = 指令是合着的（过了开合中点）且实测没合到底。不能用“实测接近全开”判断没拿东西：夹粗的东西
+    （橘子 7.4 cm、微波炉把手）时手指几乎合不拢，实测读数接近全开（12-02 K02 合爪后 -0.001 但橘子抬起来了；K01 抓住把手后
+    pull_arc 误报 not_holding）。"""
+    cfg = ctx.cfg
+    cmd = float(ctx.issued_grippers(obs)[ARMS.index(arm)])
+    closed_cmd = abs(cmd - cfg.gripper_closed) < abs(cmd - cfg.gripper_open)
+    return closed_cmd and not cfg.is_empty(grip_value(ctx, obs, arm))
+
+
 def _holding_arm(ctx, obs) -> Optional[str]:
     for a in ARMS:
-        g = grip_value(ctx, obs, a)
-        if not ctx.cfg.is_open(g) and not ctx.cfg.is_empty(g):
+        if is_holding(ctx, obs, a):
             return a
     return None
 
