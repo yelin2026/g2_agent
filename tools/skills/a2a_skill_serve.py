@@ -26,6 +26,7 @@ A 轨严格模式（SKILL_STRICT=1，缺省）：不接受模型直接给末端�
 """
 import importlib.util
 import json
+import logging
 import math
 import os
 import runpy
@@ -617,8 +618,23 @@ def _strict_check(wps):
                 + ". A waypoint with only duration_s waits in place.")
 
 
+class _ExcToSkillLog(logging.Handler):
+    """Agent2Act 服务端 logger.exception 的堆栈进 SKILL_LOG（它自己的 JSON 日志只留 exception_type，12-03 超市 r3 两个回合
+    inference_backend_failed（ValueError / IndexError）查不到出处）。"""
+
+    def emit(self, record):
+        if record.exc_info:
+            import traceback
+            try:
+                _log(event="server_exception", message=record.getMessage(),
+                     traceback="".join(traceback.format_exception(*record.exc_info))[-6000:])
+            except Exception:                                   # noqa: BLE001
+                pass
+
+
 def _patch():
     global STATE
+    logging.getLogger("agent2act.service.server").addHandler(_ExcToSkillLog())
     a2a_cfg = _argv_config()
     nav = _load_nav() if os.environ.get("SKILL_NAV", "1") != "0" else None
     if nav is not None:
