@@ -492,6 +492,16 @@ class A2ACtx:
         body = pad(left_ch.body) if left_ch.body else pad(right_ch.body)
         grips = [[lg[k][0], rg[k][1]] for k in range(n)]
         meta = dict(left_ch.metadata)
+        # 12-03：原来整份复制左手块的 metadata，cartesian_path 只有左手块那么长；右手块更长时 Agent2Act 读
+        # path[arm][steps-1] 越界（IndexError，inference_backend_failed，回合直接判死：超市 r3 提篮走 / 双手抱箱）。
+        # 路径左手取左块、右手取右块，各自补齐到合成后的步数；只描述单臂编译过程的字段去掉
+        lp, rp = left_ch.metadata.get("cartesian_path"), right_ch.metadata.get("cartesian_path")
+        if isinstance(lp, dict) and isinstance(rp, dict) and lp.get("left") and rp.get("right"):
+            meta["cartesian_path"] = {"left": pad(lp["left"]), "right": pad(rp["right"])}
+        else:
+            meta.pop("cartesian_path", None)
+        for k in ("local_ik", "generated_endpoint", "motion_steps", "target_hold_steps"):
+            meta.pop(k, None)
         meta.update(compiler="skill:both_arms")
         return ActionChunk(left_ch.kind, left_ch.frame, left_ch.dt_s, la, ra, grips, meta, body, [])
 
@@ -616,6 +626,20 @@ def _strict_check(wps):
                 "(one skill per waypoint): " + ", ".join(sorted(SKILL_KEYS | {"navigate_to"}))
                 + ("" if not ALLOW_BASE_MOVE else ", or base_move for small base corrections")
                 + ". A waypoint with only duration_s waits in place.")
+
+
+def _check_chunk_meta(ch):
+    """技能拼出来的动作块：metadata 里的逐步末端路径（cartesian_path）短于块的步数时去掉（Agent2Act 跟踪反馈按
+    path[arm][steps-1] 取，短了就抛异常、整回合判死）。只去掉对不上的诊断信息，不改动作本身。"""
+    path = (ch.metadata or {}).get("cartesian_path")
+    if path is None:
+        return
+    ok = isinstance(path, dict) and all(isinstance(path.get(a), list) and len(path[a]) >= ch.steps for a in ("left", "right"))
+    if not ok:
+        ch.metadata.pop("cartesian_path", None)
+        ch.metadata.pop("generated_endpoint", None)
+        _log(event="chunk_meta_dropped", what="cartesian_path", steps=ch.steps,
+             path_len={a: len(path.get(a) or []) for a in ("left", "right")} if isinstance(path, dict) else None)
 
 
 class _ExcToSkillLog(logging.Handler):
@@ -834,6 +858,7 @@ def _patch():
             if ch is not None:
                 _hold_base(job, ch)
                 job.sim_steps = getattr(job, "sim_steps", 0) + ch.steps
+                _check_chunk_meta(ch)
                 ch.metadata.update(sequence=self.sequence, mode="motion", planner_status="continue",
                                    issued_steps=ch.steps, generated_steps=ch.steps, skill=job.name)
                 self._last_issued = ch
