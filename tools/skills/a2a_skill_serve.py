@@ -18,7 +18,7 @@ A 轨严格模式（SKILL_STRICT=1，缺省）：不接受模型直接给末端�
   SKILL_ALLOW_BASE_MOVE 1（缺省）
   SKILL_MAX_CALLS  每回合技能决策上限（一串算一次；A 轨回合脚本缺省 30；到了之后再调用技能被拒，并写 POLICY_DONE_FILE 结束回合）
   SKILL_GT         诊断层 D2：逗号分隔要换成真值的参数，如 reach.point,reach.approach,pull_arc.direction,navigate_to.goal,
-                   feedback（见 skills/oracle.py）；需要 SKILL_TASK + SKILL_MANIFEST + BMK_TARGET_FILE
+                   feedback（真值由评测插件 SKILL_EVAL_PLUGIN 提供，见 docs/INTERFACE.md）；需要 SKILL_TASK + SKILL_MANIFEST + BMK_TARGET_FILE
   SKILL_ALLOW_GT_ARGS 1：参数里写 {"gt": true} 的原子操作全部参数取真值（只给参考解脚本 configs/agent2act/*_skill_ref_*.json 用）
   其余导航相关变量同 tools/nav/a2a_nav_serve.py（NAV_MAP、NAV_PLACES、BMK_TARGET_FILE、POLICY_DONE_FILE、NAV_FAST_FILE…）
 
@@ -40,7 +40,6 @@ sys.path.insert(0, str(CODE))
 
 from skills import atoms as A  # noqa: E402
 from skills import library as L  # noqa: E402
-from skills import truth_guard  # noqa: E402
 from skills.geometry import Camera, DepthImage  # noqa: E402
 from skills.instructions import SKILL_INSTRUCTIONS, skills_context  # noqa: E402
 
@@ -50,6 +49,33 @@ ALLOW_BASE_MOVE = os.environ.get("SKILL_ALLOW_BASE_MOVE", "1") != "0"
 MAX_CALLS = int(os.environ.get("SKILL_MAX_CALLS", "0") or 0)
 ALLOW_GT_ARGS = os.environ.get("SKILL_ALLOW_GT_ARGS", "0") == "1"
 SKILL_KEYS = set(A.ATOMS)
+
+# 评测插件：真值替换（诊断层 D2、参考解 {"gt": true}）和“技能执行时不能读真值”的检查都由评测仓库提供
+# （SKILL_EVAL_PLUGIN=<模块名>，模块里有 oracle.GtProvider 和 truth_guard），这个仓库不带任何读真值的代码。
+# 不设插件：没有真值替换，也不装检查（真机 / 别的评测直接用）。
+EVAL_PLUGIN = os.environ.get("SKILL_EVAL_PLUGIN", "")
+
+
+class _NoTruthGuard:
+    @staticmethod
+    def active():
+        import contextlib
+        return contextlib.nullcontext()
+
+    @staticmethod
+    def install():
+        return None
+
+
+def _eval_plugin():
+    if not EVAL_PLUGIN:
+        return None
+    import importlib
+    return importlib.import_module(EVAL_PLUGIN)
+
+
+EVAL = _eval_plugin()
+truth_guard = getattr(EVAL, "truth_guard", None) or _NoTruthGuard()
 
 
 def _log(**kw):
@@ -638,8 +664,9 @@ def _patch():
         calib = StaticRgbCalibration(rc)
     gt = None
     if os.environ.get("SKILL_GT") or ALLOW_GT_ARGS:
-        from skills.oracle import GtProvider
-        gt = GtProvider.from_env(nav)
+        if EVAL is None or not hasattr(EVAL, "oracle"):
+            raise SystemExit("SKILL_GT / 参考解（SKILL_ALLOW_GT_ARGS）要评测插件提供真值：设 SKILL_EVAL_PLUGIN（见 docs/INTERFACE.md）")
+        gt = EVAL.oracle.GtProvider.from_env(nav)
     STATE = SkillState(_load_cfg(a2a_cfg), calib, nav, gt)
     truth_guard.install()
 

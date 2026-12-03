@@ -226,29 +226,6 @@ def test_single_reach_reserves_approach_and_lift():
 
 
 # ================================================================= 四条规则
-def test_rule1_skills_cannot_read_ground_truth(tmp_path, monkeypatch):
-    from skills import truth_guard as TG
-    TG.install()
-    f = tmp_path / "states.jsonl"
-    f.write_text("{}\n")
-    open(f).close()                                                    # 技能外：放行
-    with TG.active():
-        with pytest.raises(TG.TruthAccessError):
-            open(f)
-        tg = tmp_path / "targets.json"
-        tg.write_text("{}")
-        monkeypatch.setenv("BMK_TARGET_FILE", str(tg))
-        with pytest.raises(TG.TruthAccessError):
-            open(tg)
-        monkeypatch.setattr(TG, "ALLOWED_CALLERS", ("tests/test_skill_atoms.py",))   # 导航定位那样的白名单调用方
-        open(tg).close()
-    from skills.oracle import GtProvider
-    gt = GtProvider({}, str(tg), str(tmp_path), set())
-    with TG.active():
-        with pytest.raises(TG.TruthAccessError):
-            gt.targets(wait_s=0)
-
-
 def test_rule1_static_no_truth_interfaces_in_skill_code():
     import pathlib
     root = pathlib.Path(__file__).resolve().parents[1] / "skills"
@@ -307,19 +284,6 @@ def test_rule4_pull_arc_does_not_report_door_angle_to_the_model():
     step = job.steps[3]
     assert set(step) - {"skill", "result", "pull_steps", "skipped_arc_points", "radius_prior_source", "trace"} == set()
     # trace（手绕估计转轴走过的角度）只进日志：启动器给模型的 skill_finished 里去掉 trace
-
-
-def test_sensitivity_noise_moves_gt_point_and_flips_direction():
-    from skills.oracle import GtProvider
-    gt = GtProvider({"task": "x"}, "", "", set(), noise="reach.point=0.05,pull_arc.direction=flip", seed=3)
-    args, used = gt._apply_noise("reach", {"point": {"base": [0.5, 0.0, 0.9]}, "approach": "top"}, ["reach.point"])
-    p = np.array(args["point"]["base"])
-    assert np.linalg.norm(p - [0.5, 0, 0.9]) == pytest.approx(0.05, abs=1e-4) and p[2] == pytest.approx(0.9)
-    assert "reach.point~0.05" in used
-    args, used = gt._apply_noise("pull_arc", {"direction": "left"}, ["pull_arc.direction"])
-    assert args["direction"] == "right"
-    args, used = gt._apply_noise("reach", {"point": {"base": [0.5, 0, 0.9]}}, [])   # 没换成真值的参数不加噪声
-    assert args["point"]["base"] == [0.5, 0, 0.9]
 
 
 def test_reach_falls_back_to_straight_moves_only_when_every_pose_is_reachable():
