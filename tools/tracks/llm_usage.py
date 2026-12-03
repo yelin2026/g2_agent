@@ -75,7 +75,8 @@ def install(path: str | None = None) -> bool:
 
     def send(self, request, event):
         t0, wall0 = time.monotonic(), time.time()
-        rec = {"wall": round(wall0, 3), "model": getattr(self, "model", None), "outcome": "ok"}
+        rec = {"wall": round(wall0, 3), "model": getattr(self, "model", None),
+               "effort": getattr(self, "reasoning_effort", None), "outcome": "ok"}
         try:
             result = orig(self, request, event)
         except BaseException as e:
