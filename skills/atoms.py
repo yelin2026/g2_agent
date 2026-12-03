@@ -499,6 +499,14 @@ def plan_reach_group(ctx, obs, R, followers):
 
     import time as _time
     t0 = _time.monotonic()
+    # cuRobo 避障进入（SKILL_CUROBO=1）：这一帧头部深度做障碍，模型给的点、预抓取点附近清空（要碰的东西本身不算障碍）；
+    # 拿着东西时手边也清空（手里的东西不在机器人模型里，深度会把它当障碍）
+    fp = getattr(ctx, "free_path", None)
+    # 从上往下（有预抓取上方的进入点 via）：进入段只到 via，要抓的东西不清空、照样当障碍 —— 12-03 K02 三次抓空都是
+    # 清空了橘子之后进入路径 / 手指扫过橘子把它推走 9–15 cm。侧向接近（门把手）预抓取点贴着表面，才清空模型给的点附近
+    top_down = float(np.asarray(R["rot"])[2, 2]) < -0.7
+    clear = ([] if top_down else [R.get("contact"), R.get("pre")]) + ([cur_tcp] if is_holding(ctx, obs, arm) else [])
+    pl.free_path = fp(obs, arm, clear) if fp else None
 
     def attempt(off, yaw, rk, seeds):
         pre = np.asarray(R["pre"], float) + off
@@ -526,7 +534,8 @@ def plan_reach_group(ctx, obs, R, followers):
             errs.append(f"yaw {yaw:.0f} off {np.linalg.norm(off) * 100:.0f}cm: {e}"[:120])
             return None
         segs = plan["segments"]
-        return {"rot": rk, "yaw": yaw, "offset": off, "entry": plan["entry"],
+        cu = getattr(pl.free_path, "stats", None)
+        return {"curobo": dict(cu) if cu else None, "rot": rk, "yaw": yaw, "offset": off, "entry": plan["entry"], "entry_planner": plan.get("entry_planner", "own"),
                 "via_rows": segs[0] if via is not None else [], "follower_rows": segs[k0:],
                 "tier": ("strict", "relaxed")[plan["tier"]], "cost": plan["cost"], "poses": fp, "pre": pre}
 
@@ -639,10 +648,18 @@ def atom_reach(ctx, R, job, obs):
         info = {"plan": {"tier": plan["tier"], "entry_max_dq": round(float(plan["cost"]), 2),
                          "jointly_planned": [k for k, _ in followers],
                          "candidate_offset_cm": round(float(np.linalg.norm(plan["offset"])) * 100, 1),
-                         "candidate_rotation_deg": plan["yaw"]}}
+                         "candidate_rotation_deg": plan["yaw"], "entry_planner": plan.get("entry_planner", "own"),
+                         **({"curobo": plan["curobo"]} if plan.get("curobo") else {})}}
     else:
         pre = np.asarray(R["pre"], float)
-        ch, rot = compile_move(ctx, obs, arm, pre, R["rot"], grip=grip, what="reach")
+        if float(np.asarray(R["rot"])[2, 2]) < -0.7:
+            # 从上往下的退路也先到预抓取点上方再竖直下来：直接直线过去会横着扫过要抓的东西（12-03 K02 L0 / L2 把橘子推走）
+            via = pre + UP * cfg.via_above_m
+            ch, rot = compile_move(ctx, obs, arm, via, R["rot"], grip=grip, what="reach")
+            obs = yield ch
+            ch, rot = compile_move(ctx, obs, arm, pre, rot, grip=grip, what="reach", allow_flip=False)
+        else:
+            ch, rot = compile_move(ctx, obs, arm, pre, R["rot"], grip=grip, what="reach")
         obs = yield ch
         info = {"plan": {"tier": "cartesian_fallback", "joint_plan_failure": fallback_reason}} \
             if fallback_reason else {}

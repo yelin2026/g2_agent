@@ -31,6 +31,8 @@ import os
 import runpy
 import sys
 import time
+
+import numpy as np
 from pathlib import Path
 
 CODE = Path(__file__).resolve().parents[2]
@@ -87,6 +89,41 @@ def _load_nav():
 
 
 _FK = []
+
+# cuRobo 接 reach 的“进入”段（skills/curobo_planner.py）：SKILL_CUROBO=1 打开；障碍只来自头部深度。
+# 开不起来（没装 / 没卡 / 导入失败）就记一条日志、退回自己的规划，不影响评测继续跑。
+CUROBO = os.environ.get("SKILL_CUROBO", "0") == "1"
+_CU = []
+
+
+def _curobo(body):
+    if not CUROBO:
+        return None
+    if not _CU:
+        try:
+            from skills.curobo_planner import CuroboArmPlanner
+            cp = CuroboArmPlanner(body)
+            _log(event="curobo_ready", init_s=cp.init_s)
+            _CU.append(cp)
+        except Exception as e:                                  # noqa: BLE001
+            _log(event="curobo_unavailable", error=f"{type(e).__name__}: {e}"[:300])
+            _CU.append(None)
+    return _CU[0]
+
+
+def _resample_rows(rows, q0, max_dq=0.06):
+    """cuRobo 插值轨迹（每 25 ms 一行，步子很小）按关节最大变化 max_dq 重新取点：行数和自己的关节插值同一量级，
+    rows_chunks 每行 joint_row_s，执行时长不会因为行太密被拉长。"""
+    if not rows:
+        return rows
+    out, last = [], list(q0)
+    for q in rows:
+        if max(abs(a - b) for a, b in zip(q, last)) >= max_dq:
+            out.append(list(q))
+            last = q
+    if not out or out[-1] != list(rows[-1]):
+        out.append(list(rows[-1]))
+    return out
 
 
 def _urdf_fk():
@@ -356,6 +393,62 @@ class A2ACtx:
                           joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
 
     # ---- 身体（set_posture）：body 关节 = 升降 / 前倾 / 侧倾 / 转腰（Agent2Act 的路点只开放 waist_yaw，这里直接给 body 行）
+    def free_path(self, obs, arm, clear_points=()):
+        """cuRobo 的“从当前姿态进到目标关节配置”：先用这一帧头部深度更新障碍（模型给的点附近清空），返回
+        fn(home14, q_target14) -> 行（失败抛 PlanError）；cuRobo 没开 / 没深度时返回 None（用自己的进入方式）。"""
+        from skills.planner import PlanError
+        cp = _curobo(self.body_now(obs))
+        if cp is None:
+            return None
+        cam, depth = self.camera(obs, "head"), self.depth(obs, "head")
+        if cam is None or depth is None:
+            _log(event="curobo_scene", arm=arm, skipped="no head depth / calibration")
+            return None
+        try:
+            cp.set_locks(self.body_now(obs))
+            sx, sy = depth.width / cam.width, depth.height / cam.height
+            K = np.array([[cam.fx * sx, 0, cam.cx * sx], [0, cam.fy * sy, cam.cy * sy], [0, 0, 1.0]])
+            d = np.where(depth.valid(), depth.mm / 1000.0, 0.0)
+            info = cp.update_scene(d, K, cam.T, self.q14(obs), clear_points=[np.asarray(p, float) for p in clear_points if p is not None])
+        except Exception as e:                                  # noqa: BLE001
+            _log(event="curobo_scene", arm=arm, error=f"{type(e).__name__}: {e}"[:300])
+            return None
+        _log(event="curobo_scene", arm=arm, **info)
+        stats = {"calls": 0, "ok": 0, "s": 0.0}
+        # 调试回放：SKILL_CUROBO_DUMP=<目录> 时把这一帧的输入（深度、内外参、关节、清空点）和每次规划的目标关节存成 npz，
+        # 离线用 tools/skills/curobo_replay.py 复现（不起仿真）
+        dump_dir = os.environ.get("SKILL_CUROBO_DUMP")
+        dump = None
+        if dump_dir:
+            os.makedirs(dump_dir, exist_ok=True)
+            dump = {"path": os.path.join(dump_dir, f"scene_{len(os.listdir(dump_dir)):03d}_{arm}.npz"), "targets": [], "homes": [],
+                    "ok": []}
+            dump["base"] = dict(depth_m=d.astype(np.float32), K=K, T=np.asarray(cam.T, float), q14=np.asarray(self.q14(obs), float),
+                                body=np.asarray(self.body_now(obs), float),
+                                clear=np.asarray([p for p in clear_points if p is not None], float).reshape(-1, 3))
+
+        def save_dump():
+            if dump:
+                np.savez_compressed(dump["path"], **dump["base"], targets=np.asarray(dump["targets"], float).reshape(-1, 14),
+                                    homes=np.asarray(dump["homes"], float).reshape(-1, 14), ok=np.asarray(dump["ok"], bool))
+        save_dump()
+
+        def fn(home, q_target):
+            stats["calls"] += 1
+            r = cp.plan_joint(list(home), list(q_target))
+            if dump:
+                dump["targets"].append(list(q_target)); dump["homes"].append(list(home)); dump["ok"].append(r["rows"] is not None)
+                save_dump()
+            stats["s"] = round(stats["s"] + r["s"], 2)
+            _log(event="curobo_plan", arm=arm, ok=r["rows"] is not None, s=r["s"], reason=r.get("reason"), diag=r.get("diag"),
+                 rows=len(r["rows"]) if r["rows"] else 0)
+            if r["rows"] is None:
+                raise PlanError(r["reason"])
+            stats["ok"] += 1
+            return _resample_rows(r["rows"], home)
+        fn.stats = stats
+        return fn
+
     def body_now(self, obs):
         from agent2act.domain.actions import body_start
         return list(body_start(obs, self.spec))

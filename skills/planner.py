@@ -33,6 +33,10 @@ class ArmPlanner:
                  rng_seed: int = 0):
         self.ik, self.elbow, self.limits = ik, elbow, [tuple(l) for l in limits]
         self.tcp_z = tcp_z                                  # (q14, side) -> 夹爪中心高度（base_link z），查关节插值途中下探
+        # free_path(home14, q_target14) -> 行：避障的“进入”段（cuRobo + 深度障碍，tools/skills/a2a_skill_serve.py free_path）；
+        # 给了就先用它，候选都不行再退回自己的关节插值 / 先抬手（entry）
+        self.free_path: Optional[Callable] = None
+        self.free_path_tries = 6
         self.tcp_offset, self.n = tcp_offset, n_arm
         self.elbow_min_y, self.joint_margin = elbow_min_y, joint_margin
         self.extra_margin = {int(k): float(v) for k, v in (extra_margin or {}).items()}
@@ -175,6 +179,14 @@ class ArmPlanner:
             cost = max(abs(a - b) for a, b in zip(qpose[0][s], list(home)[s]))
             cands.append((cost, qpose[0], segs))
         cands.sort(key=lambda c: c[0])
+        if self.free_path is not None:
+            for cost, q0, segs in cands[:self.free_path_tries]:
+                try:
+                    entry = self.free_path(home, q0)
+                except PlanError as e:
+                    errs.append(f"cuRobo: {e}"[:80])
+                    continue
+                return {"entry": entry, "segments": segs, "cost": cost, "tier": 0, "entry_planner": "curobo"}
         for ti, fz in enumerate(floors if floors is not None else [floor_z]):
             for cost, q0, segs in cands:
                 try:
@@ -182,7 +194,8 @@ class ArmPlanner:
                 except PlanError as e:
                     errs.append(str(e)[:80])
                     continue
-                return {"entry": entry, "segments": segs, "cost": cost, "tier": ti}
+                return {"entry": entry, "segments": segs, "cost": cost, "tier": ti,
+                        "entry_planner": "own" if self.free_path is None else "own_fallback"}
         raise PlanError(f"{len(cands)} candidate arm configurations, none works for the whole sequence"
                         + (f" ({errs[-1]})" if errs else ""))
 
