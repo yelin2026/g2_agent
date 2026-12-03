@@ -47,6 +47,9 @@ from skills.instructions import SKILL_INSTRUCTIONS, skills_context  # noqa: E402
 LOG = os.environ.get("SKILL_LOG", "")
 STRICT = os.environ.get("SKILL_STRICT", "1") != "0"
 ALLOW_BASE_MOVE = os.environ.get("SKILL_ALLOW_BASE_MOVE", "1") != "0"
+# base_move 只给小修正：12-03 超市过门槛 BMK 里模型一步 base_move 1.5 m（绕过限速分段的 navigate_to），底盘 0.75 m/s 冲门槛翻车。
+# 严格模式下单个路点平移超过 SKILL_BASE_MOVE_MAX_M（缺省 0.3 m）就退回，让模型改用 navigate_to
+BASE_MOVE_MAX_M = float(os.environ.get("SKILL_BASE_MOVE_MAX_M", "0.3"))
 MAX_CALLS = int(os.environ.get("SKILL_MAX_CALLS", "0") or 0)
 ALLOW_GT_ARGS = os.environ.get("SKILL_ALLOW_GT_ARGS", "0") == "1"
 SKILL_KEYS = set(A.ATOMS)
@@ -594,6 +597,16 @@ def _strict_check(wps):
         if "navigate_to" in w:
             continue
         if "base_move" in w and ALLOW_BASE_MOVE:
+            bm = w["base_move"]
+            try:
+                dist = math.hypot(float(bm[0]), float(bm[1]))
+            except Exception:
+                dist = 0.0
+            if BASE_MOVE_MAX_M > 0 and dist > BASE_MOVE_MAX_M + 1e-6:
+                raise ContractError(
+                    f"skill track: base_move is only for small base corrections (at most {BASE_MOVE_MAX_M:.2f} m per "
+                    f"waypoint, got {dist:.2f} m). Use navigate_to to drive further (it plans around obstacles and "
+                    "limits speed).")
             continue
         raw = sorted(set(w) & {"left_pose", "right_pose", "waist_yaw", "grippers", "base_move"})
         if raw:
