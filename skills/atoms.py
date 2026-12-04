@@ -29,7 +29,7 @@ import numpy as np
 from .geometry import UP, axis_angle, end_pose_for_tcp, rotation_angle, surface_normal, unit
 from .library import (ARMS, SkillFailure, is_holding, _approach_vec, _arm, _clean, _clip, _DepthCam, _holding_arm, _num,
                       _signed_angle, _wrap, check_arrival, compile_move, door_geometry, flip180, grasp_rotation,
-                      grip_value, line_moves, public, resolve_point, rows_chunks, set_grip, tcp_now)
+                      grip_value, line_moves, public, resolve_point, rows_chunks, set_grip, tcp_now, snap_to_front)
 
 ATOMS = ("look_at", "reach", "approach", "close_gripper", "open_gripper", "move_hand", "rotate_wrist", "pull_arc", "shake",
          "move_both_hands", "retract", "push_base", "insert", "both_arms", "set_gripper", "push_arc", "wipe", "give",
@@ -251,6 +251,11 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
                     surf = surface_at(ctx, obs, pt)
                 except Exception:
                     surf = None
+        snap = None
+        if surf is not None and surf.get("kind") == "vertical" and abs(float(z[2])) < 0.5:
+            snap = snap_to_front(ctx, pt)                          # 把手等凸出物：抓点吸到它的正面（门面法线仍按原来的点拟合）
+            if snap is not None:
+                P = snap["p"]
         fingers = args.get("fingers", "horizontal")
         if fingers not in ("horizontal", "vertical"):
             raise SkillFailure("invalid_args", "fingers must be horizontal or vertical")
@@ -269,7 +274,8 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
         return {"arm": arm, "p": P, "z": z, "rot": rot, "contact": contact, "pre": contact - z * standoff,
                 "standoff": standoff, "insert": ins, "yaw_given": "finger_yaw_deg" in args, "surface": surf,
                 "holding": holding_now, "keep_orientation": keep,
-                "approach_name": "keep_orientation" if keep else (ap if isinstance(ap, str) else "vector"), "_point": pt}
+                "approach_name": "keep_orientation" if keep else (ap if isinstance(ap, str) else "vector"), "_point": pt,
+                "front_snap_m": snap["moved_m"] if snap else 0.0}
     if name == "approach":
         arm = _seq_arm(seq, ctx, obs, args.get("arm"))
         if "distance_m" in args:

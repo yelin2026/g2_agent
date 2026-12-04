@@ -61,6 +61,10 @@ class SkillConfig:
     grip_ramp_s: float = 0.7
     grip_hold_s: float = 0.5
     depth_window_px: int = 2
+    # 侧向接近竖直面（门把手）时：模型像素附近这么大的范围里离相机最近的表面当抓点（把手正面）；
+    # 模型像素稍微点偏、深度落到杆后面的门板上（深 2–3 cm）时夹爪伸太深、手指顶门板滑脱（12-04 K01 子测试 T3 / T5）
+    front_snap_m: float = 0.015
+    front_snap_max_m: float = 0.04     # 近处的面比原来的点近这么多以上就不吸（多半是别的东西挡在前面）
     door_radius_prior_m: float = 0.35  # 深度图找不到门边时的门轴半径先验
     door_radius_range_m: tuple = (0.12, 0.75)
     door_step_deg: float = 10.0
@@ -166,6 +170,28 @@ def _arm(v, default=None):
     if v not in ARMS:
         raise SkillFailure("invalid_args", "arm must be \"left\" or \"right\"")
     return v
+
+
+def snap_to_front(ctx, pt) -> Optional[dict]:
+    """侧向接近竖直面时把模型给的像素点吸到附近（front_snap_m 内）离相机最近的表面：沿同一条像素射线取那个深度。
+    只用这一帧深度，不读真值；范围在“模型点附近 1–2 cm”之内（规则 2）。不用吸 / 吸不了返回 None。"""
+    if pt.get("form") != "pixel" or pt.get("_cam") is None or pt.get("_depth") is None:
+        return None
+    cam, depth, cfg = pt["_cam"], pt["_depth"], ctx.cfg
+    ud, vd = pt["_uv_depth"]
+    z0 = float(pt["depth_m"])
+    fx_d = cam.fx * depth.width / cam.width
+    r = max(2, int(math.ceil(cfg.front_snap_m * fx_d / max(z0, 0.1))))
+    ui, vi = int(round(ud)), int(round(vd))
+    win = depth.mm[max(0, vi - r):vi + r + 1, max(0, ui - r):ui + r + 1]
+    good = win[(win > 0) & (win < 65535)]
+    if good.size < 4:
+        return None
+    zn = float(np.percentile(good, 5)) / 1000.0
+    if not (0.005 <= z0 - zn <= cfg.front_snap_max_m):
+        return None
+    us, vs = pt["pixel_source"]
+    return {"p": cam.backproject(us, vs, zn), "moved_m": round(z0 - zn, 4)}
 
 
 def resolve_point(ctx, obs, point, label="point") -> dict:
