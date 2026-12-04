@@ -60,6 +60,7 @@ class NavParams:
     squeeze_clear_m: float = 0.008  # 最后一档：比底盘只宽 2–3 cm 的过道（kosmo 水吧台和岛台之间 0.81 m），只能横移挤过去；
                                     # 这一档限速 v_min
     allow_squeeze: bool = False     # 打开最后一档（kosmo 场景用；超市 2026-11-28 在 1–2.5 cm 余量处擦过货架，缺省关）
+    turn_spot_m: float = 1.2       # 起点转不开、按原朝向走不通时，在这么远内找能整圈转身的点（_plan_via_turn_spot）
     escape_m: float = 0.3         # 开局 / 离开站位时外形已经贴着障碍：前这么远只要求不更贴近
     turn_first_deg: float = 5.0   # 朝向差大于这个先原地转再走（和规划时“拐点上原地转身、段内朝向不变”的检查一致）
     lookahead_m: float = 2.5      # 前方多远内检查动态障碍挡路
@@ -197,7 +198,7 @@ class Navigator:
             return self.grid, []
         return self.grid.with_obstacles(infl, bx), humans
 
-    def _plan_path(self, pose: Pose, g: OccupancyGrid) -> Optional[Path]:
+    def _plan_path(self, pose: Pose, g: OccupancyGrid, turn_spot: bool = True) -> Optional[Path]:
         """A* 出栅格路径（按半径膨胀），再按完整外形拉直、给每段定车头朝向（_fp_shortcut）；不改状态。
         半径依次试：底盘内切半径 → 外形半宽 → 外接半径（外接半径膨胀出来的路任何朝向都过得去）；
         离障余量依次试 padding → tight_clear_m → squeeze_clear_m。"""
@@ -210,7 +211,10 @@ class Navigator:
         squeeze = max(self.p.squeeze_clear_m, 0.3 * res)
         tiers = [fp.padding, min(fp.padding, tight)] + ([min(fp.padding, squeeze)] if self.p.allow_squeeze else [])
         for mc in tiers:
-            for r in (fp.inscribed, min(fp.half_width, fp.radius), fp.radius):
+            # A* 膨胀半径 = 外形半径（不含 padding）+ 这一档余量。原来固定含 5 cm padding，放宽档位只放宽了外形检查、
+            # A* 本身仍要 0.368 m 半径 —— kosmo 水吧台过道（宽约 0.69 m）永远无路（2026-11-29 K02 L2/L3 no_path）
+            for r0 in (fp.inscribed, min(fp.half_width, fp.radius), fp.radius):
+                r = r0 - fp.padding + mc
                 if any(abs(r - t[0]) < 1e-3 and abs(mc - t[1]) < 1e-4 for t in tried):
                     continue
                 tried.append((r, mc))
@@ -221,6 +225,37 @@ class Navigator:
                 if self._fp_shortcut(path, fp, g, pose):
                     return path
         self._last_tried = tried
+        if turn_spot:
+            return self._plan_via_turn_spot(pose, g, fp, tiers)
+        return None
+
+    def _plan_via_turn_spot(self, pose: Pose, g: OccupancyGrid, fp: Footprint, tiers) -> Optional[Path]:
+        """起点转不开身、按当前朝向又走不通时（贴着柜台的抓取站位，过道只够顺着走、横着走不下）：
+        在附近 turn_spot_m 内找一个整圈转身都扫得过的点，保持当前朝向直线挪过去，在那里转身再规划。
+        2026-11-29 K02 L2：拿着橘子背对水吧台过道，朝柜台横移要 0.757 m 宽、过道 0.776 m，A* 那条线偏了 3.6 cm；
+        西边 0.3 m 就是开阔处，但拉直只沿 A* 线走，想不到先过去转身。"""
+        here = self.motion_clearance(g, fp, pose, pose)
+        yaws = np.linspace(-math.pi, math.pi, 16, endpoint=False)
+        cands = []
+        for d in np.arange(0.15, self.p.turn_spot_m + 1e-9, 0.15):
+            for ang in np.linspace(-math.pi, math.pi, 24, endpoint=False):
+                cands.append((d, (pose[0] + d * math.cos(ang), pose[1] + d * math.sin(ang), pose[2])))
+        for mc in tiers:
+            need_move = min(mc, max(here - 0.005, 0.0))       # 离开时不比现在更贴近
+            for d, spot in cands:
+                if float(g.clearance(np.array([spot[0]]), np.array([spot[1]]))[0]) < fp.inscribed - fp.padding + mc:
+                    continue
+                if min(self.motion_clearance(g, fp, (spot[0], spot[1], y), (spot[0], spot[1], y)) for y in yaws) < mc:
+                    continue
+                if self.motion_clearance(g, fp, pose, spot) < need_move - 1e-9:
+                    continue
+                sub = self._plan_path(spot, g, turn_spot=False)
+                if sub is None or sub.headings is None:
+                    continue
+                sub.points = np.vstack([np.asarray(pose[:2], float)[None], sub.points])
+                sub.headings = [pose[2]] + list(sub.headings)
+                sub.notes.append(f"turn_spot=({spot[0]:.2f},{spot[1]:.2f}) d={d:.2f}")
+                return sub
         return None
 
     def _adopt(self, path: Path, pose: Pose, reason: str) -> None:

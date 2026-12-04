@@ -63,13 +63,16 @@ class Footprint:
 
     @classmethod
     def from_arm(cls, fk, arm: Sequence[float], body: Sequence[float], held=(), padding: float = 0.05) -> "Footprint":
-        """由关节角建外形（正运动学：两条手臂所有连杆 + 夹爪中心）。held：[(cx, cy, size_x, size_y)]。"""
+        """由关节角建外形（正运动学：两条手臂所有连杆 + 夹爪中心）。
+        held：[(cx, cy, size_x, size_y)] 或带高度的 [(cx, cy, size_x, size_y, cz, size_z)]（held_with_z 的格式，世界系 z）。"""
         pts = fk.arm_points(arm, body)
         links = {side: [(float(p[0]), float(p[1])) for p in P] for side, P in pts.items()}
         links_z = {side: [float(p[2]) + BASE_Z for p in P] for side, P in pts.items()}
         hands = {side: P[-1] for side, P in links.items()}
         held = list(held)
-        held_z = [(h[4], h[5]) for h in held if len(h) >= 6]
+        # 第 5、6 个是高度中心和竖直尺寸（2026-11-29 前误当成 (z0, z1)：高度范围倒过来，手里的东西按全高算，
+        # 拿着东西过窄处时外形总是“碰”）
+        held_z = [(h[4] - h[5] / 2, h[4] + h[5] / 2) for h in held if len(h) >= 6]
         held = [tuple(h[:4]) for h in held]
         return cls(hands=hands, held=held, padding=padding, links=links, links_z=links_z,
                    held_z=held_z if len(held_z) == len(held) else [])

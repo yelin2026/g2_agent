@@ -330,3 +330,41 @@ def test_layer_and_upper_parts():
     assert Navigator.motion_clearance(g, fp2, pose, pose) == 0.0
     h = g.with_obstacles([(1.0, 1.0, 0.2)])         # 临时障碍按全高
     assert h.layer(1.5, 1.6).occupied(1.0, 1.0)
+
+
+# ---------------- 2026-11-29 kosmo 水吧台过道 ----------------
+def test_from_arm_held_center_and_size():
+    """held 的第 5、6 个是高度中心和竖直尺寸（held_with_z 的格式），不是 (z0, z1)。"""
+    class FK:
+        def arm_points(self, arm, body):
+            return {"right": np.array([[0.1, -0.2, 0.8], [0.3, -0.2, 0.8]])}
+    fp = Footprint.from_arm(FK(), [], [], held=[(0.32, -0.2, 0.07, 0.07, 1.0, 0.08)])
+    assert fp.held_z == [pytest.approx((0.96, 1.04))]
+    assert fp.upper_range()[0] > 0.85
+
+
+def test_squeeze_tier_applies_to_astar():
+    """0.70 m 过道（底盘宽 0.636 m，每边 3 cm）：只有 0.8 cm 那一档能过；A* 膨胀半径也要按这一档放宽。"""
+    g = room(10.0, 6.0, res=0.025)
+    add_box(g, 3.0, 0.1, 7.0, 3.0 - 0.35)
+    add_box(g, 3.0, 3.0 + 0.35, 7.0, 5.9)
+    log = run_episode(g, (1.0, 3.0, 0.0), (9.0, 3.0, 0.0), Footprint(), params=NavParams(allow_squeeze=True))
+    assert log.status == "arrived", log.reason
+    assert log.collisions == 0
+    log = run_episode(g, (1.0, 3.0, 0.0), (9.0, 3.0, 0.0), Footprint())
+    assert log.status == "failed" and log.collisions == 0
+
+
+def test_turn_spot_when_docked_at_counter():
+    """贴着东边柜台（栅格上离 1.3 cm、朝柜台）的站位，南边是 0.75 m 宽的过道：朝柜台横移要 0.757 m 进不去，原地转不开；
+    西边是开阔处 —— 先保持朝向挪到能转身的地方，转成顺着过道再走。"""
+    g = room(6.0, 6.0, res=0.025)
+    add_box(g, 2.4, 0.1, 5.9, 5.9)                  # 东边柜台
+    add_box(g, 0.1, 0.1, 1.65 - 0.025, 3.0)         # 过道西墙：过道 x ∈ [1.65, 2.4]，宽 0.75 m
+    start = (2.4 - 0.382 - 0.03, 3.6, 0.0)          # 2.5 cm 栅格上量出来离柜台 1.3 cm（同 K02 L2 现场）
+    goal = (2.02, 0.8, -math.pi / 2)
+    log = run_episode(g, start, goal, Footprint(), params=NavParams(allow_squeeze=True))
+    assert log.status == "arrived", log.reason
+    assert log.collisions == 0
+    p = NavParams(allow_squeeze=True, turn_spot_m=0.0)
+    assert run_episode(g, start, goal, Footprint(), params=p).status == "failed"
