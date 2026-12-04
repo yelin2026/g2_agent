@@ -23,6 +23,38 @@ class PlanError(Exception):
     pass
 
 
+def position_miss(tcp_pos: Callable, home: Sequence[float], side: str, target, limits: Sequence, n_arm: int = 7,
+                  seeds: int = 12, iters: int = 60, tol: float = 0.02, rng: Optional[random.Random] = None) -> float:
+    """夹爪中心能离 target 多近（米）：只看位置、不管姿态的逆解（阻尼最小二乘 + 数值雅可比，关节限位内，多初值）。
+    姿态逆解有解的必要条件是位置到得了，所以这里离得远（> 偏移 + 容差）时，任何转角 / 初值的完整规划都必然失败
+    （12-04：昨天 r3 的 126 次 ik_unreachable 里 118 次是“每个转角都 0 个候选构型”，平均要搜满约 65 s 才判出来）。
+    tcp_pos(q14, side) -> 夹爪中心 xyz（base_link）；到 tol 以内就提前返回。"""
+    rng = rng or random.Random(0)
+    s = slice(0, n_arm) if side == "left" else slice(n_arm, 2 * n_arm)
+    lo = np.array([l[0] for l in limits[s]], float)
+    hi = np.array([l[1] for l in limits[s]], float)
+    p = np.asarray(target, float)
+    q14 = np.array(home, float)
+    best = float("inf")
+    for k in range(seeds + 1):
+        q = q14[s].copy() if k == 0 else np.array([rng.uniform(a + 0.05, b - 0.05) for a, b in zip(lo, hi)])
+        for _ in range(iters):
+            full = q14.copy(); full[s] = q
+            x = np.asarray(tcp_pos(list(full), side), float)
+            e = p - x
+            err = float(np.linalg.norm(e))
+            best = min(best, err)
+            if err < tol:
+                return best
+            J = np.zeros((3, n_arm))
+            for i in range(n_arm):
+                f2 = full.copy(); f2[s.start + i] += 1e-4
+                J[:, i] = (np.asarray(tcp_pos(list(f2), side), float) - x) / 1e-4
+            dq = J.T @ np.linalg.solve(J @ J.T + 0.0025 * np.eye(3), e)
+            q = np.clip(q + np.clip(dq, -0.3, 0.3), lo, hi)
+    return best
+
+
 class ArmPlanner:
     """ik(end_pose7, q14, side) -> q14（不收敛抛异常）；elbow(q14, side) -> 肘部在 base_link 的 y；
     limits：14 个关节的 [lo, hi]；tcp_offset：每侧夹爪中心在末端连杆系的偏移。"""
@@ -33,6 +65,7 @@ class ArmPlanner:
                  rng_seed: int = 0):
         self.ik, self.elbow, self.limits = ik, elbow, [tuple(l) for l in limits]
         self.tcp_z = tcp_z                                  # (q14, side) -> 夹爪中心高度（base_link z），查关节插值途中下探
+        self.tcp_pos: Optional[Callable] = None             # (q14, side) -> 夹爪中心 xyz：reach 快速失败的位置逆解用
         # free_path(home14, q_target14) -> 行：避障的“进入”段（cuRobo + 深度障碍，tools/skills/a2a_skill_serve.py free_path）；
         # 给了就先用它，候选都不行再退回自己的关节插值 / 先抬手（entry）
         self.free_path: Optional[Callable] = None

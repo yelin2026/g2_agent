@@ -546,6 +546,25 @@ def plan_reach_group(ctx, obs, R, followers):
         return min(found, key=lambda p: (p["tier"] != "strict", p["cost"]))
 
     zero = np.zeros(3)
+    # 0. 快速失败：整串里每个位置只看位置能不能到（姿态逆解有解的必要条件）。有一个离可达空间超过 reach_fast_fail_miss_m
+    #    （> 偏移 2 cm + 容差），下面所有转角、初值、偏移都不可能解出来 → 不搜预算，直接判 ik_unreachable，失败信息和搜满时一样
+    if getattr(pl, "tcp_pos", None) is not None and cfg.reach_fast_fail_miss_m > 0:
+        from .planner import position_miss
+        rk0 = _reach_rotations(cfg, R)[0][1]
+        pre0 = np.asarray(R["pre"], float)
+        chk = [pre0] + [np.asarray(p, float) for p, _ in _follower_poses(pre0, rk0, followers)]
+        if rk0[2, 2] < -0.7:
+            chk.append(pre0 + UP * cfg.via_above_m)
+        for P0 in chk:
+            miss = position_miss(pl.tcp_pos, home, arm, P0, pl.limits, n_arm=pl.n, rng=pl.rng)
+            if miss > cfg.reach_fast_fail_miss_m:
+                P = R["contact"]
+                raise SkillFailure("ik_unreachable", f"reach: no collision-free configuration of the {arm} arm reaches "
+                                   f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and then carries out the following "
+                                   f"{' / '.join(k for k, _ in followers) or 'moves'}",
+                                   tried=["0 candidate arm configurations (IK: the gripper centre cannot reach this point)"],
+                                   planning_s=round(_time.monotonic() - t0, 1),
+                                   _fast_fail=True, _position_miss_m=round(miss, 3))   # 下划线开头：只进技能日志，不给模型
     # 1. 模型给的点本身：转角按离当前夹爪姿态从近到远试；有了严格档的解、又超过 plan_good_enough_s 就不再试；总预算 plan_budget_s
     rots = sorted(_reach_rotations(cfg, R), key=lambda yr: rotation_angle(cur_rot, yr[1]))
     found = []

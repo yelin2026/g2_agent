@@ -112,6 +112,9 @@ class SkillConfig:
     cand_offset_yaw_step_deg: float = 45.0
     # 规划提速（12-02：解不出时一次要 1–12 分钟）：总预算；已有严格档的解后再试其他转角的时长
     plan_budget_s: float = 60.0
+    # 快速失败（12-04）：完整规划前先查整串每个位置“只看位置”能不能到；离可达空间超过这个距离就直接判 ik_unreachable。
+    # 要大于候选偏移（cand_offsets_m 最大 2 cm）+ 逆解容差，结果才和搜满预算一样；0 = 关
+    reach_fast_fail_miss_m: float = 0.05
     carry_yaw_span_deg: float = 90.0   # 拿着东西 reach（保持姿态）时绕竖直轴的候选范围（每 cand_yaw_step_deg）
     arc_max_consecutive_failures: int = 3
     insert_pre_m: float = 0.05         # insert：先在插入口外多远对准（genie PlaceConfig.pre_insert_offset 常用 0.02–0.1）

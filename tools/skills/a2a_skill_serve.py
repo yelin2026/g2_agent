@@ -417,10 +417,15 @@ class A2ACtx:
                 return None
             return float(fk.arm_points(list(q), body)[side][-1][2])     # 最后一个点 = gripper_*_center_link
 
+        def tcp_pos(q, side):
+            return fk.arm_points(list(q), body)[side][-1]               # gripper_*_center_link（base_link xyz）
+
         c = self.cfg
-        return ArmPlanner(ik, elbow, ex.spec.joint_limits[:2 * len(self.spec.left_joints)], c.tcp_offset, tcp_z=tcp_z,
-                          n_arm=len(self.spec.left_joints), elbow_min_y=c.elbow_min_y,
-                          joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
+        pl = ArmPlanner(ik, elbow, ex.spec.joint_limits[:2 * len(self.spec.left_joints)], c.tcp_offset, tcp_z=tcp_z,
+                        n_arm=len(self.spec.left_joints), elbow_min_y=c.elbow_min_y,
+                        joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
+        pl.tcp_pos = tcp_pos if fk is not None else None                # reach 快速失败（skills/atoms.plan_reach_group）
+        return pl
 
     # ---- 身体（set_posture）：body 关节 = 升降 / 前倾 / 侧倾 / 转腰（Agent2Act 的路点只开放 waist_yaw，这里直接给 body 行）
     def free_path(self, obs, arm, clear_points=()):
@@ -842,8 +847,10 @@ def _patch():
             summary["ground_truth_parameters"] = job.gt_used
         if STATE.gt is not None and STATE.gt.feedback:
             summary["truth_feedback"] = STATE.gt.truth_feedback()
-        msg = {k: v for k, v in summary.items() if k not in ("trace",)}
-        msg["steps"] = [{k: v for k, v in st.items() if k != "trace"} for st in getattr(job, "steps", None) or []]
+        # 下划线开头的字段（如 reach 快速失败的 _fast_fail / _position_miss_m）只进技能日志，不给模型（失败不给提示，规则 3）
+        msg = {k: v for k, v in summary.items() if k not in ("trace",) and not str(k).startswith("_")}
+        msg["steps"] = [{k: v for k, v in st.items() if k != "trace" and not str(k).startswith("_")}
+                        for st in getattr(job, "steps", None) or []]
         STATE.last = msg
         rt._record({"status": "skill_finished", **msg,
                     "meaning": "Result of the skill sequence. 'executed' only means every motion was carried out; it does "
