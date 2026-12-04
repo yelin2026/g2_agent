@@ -21,10 +21,11 @@ Agent 进程（`tools/skills/a2a_skill_serve.py`，Agent2Act + 技能）和外�
 | `LLM_USAGE_LOG` | 每次模型调用的 token / 用时（jsonl） |
 | `SKILL_MAX_CALLS` | 每回合技能决策上限（到了写 `POLICY_DONE_FILE` 放弃） |
 | `SKILL_CONFIG` | 技能参数 json（缺省 `configs/skills/g2crsb90d.json`） |
-| `SKILL_STRICT`、`SKILL_ALLOW_BASE_MOVE`、`SKILL_BASE_HOLD`、`SKILL_BASE_HOLD_MAX_M/_DEG` | 参数检查、push_base、技能执行时守住底盘 |
+| `SKILL_STRICT`、`SKILL_ALLOW_BASE_MOVE`、`SKILL_BASE_MOVE_MAX_M`（严格模式 base_move 单步平移上限）、`SKILL_BASE_HOLD`、`SKILL_BASE_HOLD_MAX_M/_DEG` | 参数检查、push_base、技能执行时守住底盘 |
 | `SKILL_CALIB_FROM` | 相机标定从哪个 Agent2Act 配置取 |
 | `SKILL_CUROBO`、`SKILL_CUROBO_DUMP`、`CUROBO_DIR`、`CUROBO_TORSO_SPHERES`、`BMKGEN_SIM`、`GENIE_DC` | cuRobo 开关、输入存盘、安装目录、躯干球、genie 的 G2 cuRobo 配置位置 |
 | `NAV_MAP`、`NAV_PLACES`、`NAV_PARAMS`、`NAV_TUCK`、`NAV_LOG`、`NAV_TRACE` | 导航地图、地名表、参数、收手、日志 |
+| `NAV_GOAL_POINT` | 任务指令里说的 goal point（评测按清单 goal_stance 给，`navigate_to` 用 "goal_point" 引用）|
 | `SKILL_EVAL_PLUGIN`、`SKILL_GT`、`SKILL_GT_NOISE`、`SKILL_ALLOW_GT_ARGS` | 评测插件和真值替换（见第 1 节） |
 
 ## 3. 文件约定
