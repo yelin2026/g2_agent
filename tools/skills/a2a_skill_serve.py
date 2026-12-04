@@ -659,6 +659,24 @@ def _strict_check(wps):
                 + ". A waypoint with only duration_s waits in place.")
 
 
+# 技能序列执行期间仿真不取图（12-05）：序列开始时建这个文件、结束时删（仿真端 bmk/adapters/geniesim_nav_fast.py 的
+# BMK_IMAGE_SKIP_FILE 是同一个路径，存在时观测只取关节 / 底盘状态，照常等稳）。原子操作在序列开始时就用新图解析好了，
+# 执行中只用本体状态；开微波炉参考解的剖析里观测出图占仿真主线程约 31%
+SKILL_FAST_FILE = os.environ.get("SKILL_FAST_FILE", "")
+
+
+def _skill_fast(on: bool):
+    if not SKILL_FAST_FILE:
+        return
+    try:
+        if on:
+            open(SKILL_FAST_FILE, "w").close()
+        elif os.path.exists(SKILL_FAST_FILE):
+            os.remove(SKILL_FAST_FILE)
+    except OSError:
+        pass
+
+
 def _check_chunk_meta(ch):
     """技能拼出来的动作块：metadata 里的逐步末端路径（cartesian_path）短于块的步数时去掉（Agent2Act 跟踪反馈按
     path[arm][steps-1] 取，短了就抛异常、整回合判死）。只去掉对不上的诊断信息，不改动作本身。"""
@@ -901,6 +919,17 @@ def _patch():
                                  "skill": job.name, "steps": ch.steps, "compiler": ch.metadata.get("compiler")})
                 return ch
             finish(self, job)
+            if SKILL_FAST_FILE and os.path.exists(SKILL_FAST_FILE):
+                # 序列执行期间没取图，这一帧观测里的图是序列开始前的：删标志、原地保持 2 步，下一次决策拿重新渲染的观测
+                _skill_fast(False)
+                from agent2act.domain.actions import hold_chunk
+                h = hold_chunk(obs, self.spec, steps=2)
+                self.sequence += 1
+                h.metadata.update(compiler="skill:refresh_observation", sequence=self.sequence, mode="motion",
+                                  planner_status="continue", issued_steps=h.steps, generated_steps=h.steps)
+                self._last_issued = h
+                self._last_observed = obs
+                return h
         STATE.pending = {}
         ch = orig_step(self, obs)
         jid = (ch.metadata or {}).get("skill_job_id") if ch is not None else None
@@ -912,6 +941,8 @@ def _patch():
             _log(event="issued", job=jid, call=STATE.calls, skill=job.name, args=job.args,
                  resolved=job.resolved, gt=job.gt_used,
                  immediate_failure=job.result if job.done else None)
+            if not job.done:
+                _skill_fast(True)
         STATE.pending = {}
         return ch
 
@@ -920,6 +951,7 @@ def _patch():
     orig_reset = rtmod.AgentRuntime.reset
 
     def reset(self):
+        _skill_fast(False)
         STATE.job, STATE.last, STATE.calls, STATE.failures = None, None, 0, 0
         STATE.mem = {}
         return orig_reset(self)
