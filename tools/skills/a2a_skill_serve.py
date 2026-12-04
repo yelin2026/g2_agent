@@ -26,6 +26,7 @@ A 轨严格模式（SKILL_STRICT=1，缺省）：不接受模型直接给末端�
 """
 import importlib.util
 import json
+import logging
 import math
 import os
 import runpy
@@ -46,6 +47,9 @@ from skills.instructions import SKILL_INSTRUCTIONS, skills_context  # noqa: E402
 LOG = os.environ.get("SKILL_LOG", "")
 STRICT = os.environ.get("SKILL_STRICT", "1") != "0"
 ALLOW_BASE_MOVE = os.environ.get("SKILL_ALLOW_BASE_MOVE", "1") != "0"
+# base_move 只给小修正：12-03 超市过门槛 BMK 里模型一步 base_move 1.5 m（绕过限速分段的 navigate_to），底盘 0.75 m/s 冲门槛翻车。
+# 严格模式下单个路点平移超过 SKILL_BASE_MOVE_MAX_M（缺省 0.3 m）就退回，让模型改用 navigate_to
+BASE_MOVE_MAX_M = float(os.environ.get("SKILL_BASE_MOVE_MAX_M", "0.3"))
 MAX_CALLS = int(os.environ.get("SKILL_MAX_CALLS", "0") or 0)
 ALLOW_GT_ARGS = os.environ.get("SKILL_ALLOW_GT_ARGS", "0") == "1"
 SKILL_KEYS = set(A.ATOMS)
@@ -514,6 +518,16 @@ class A2ACtx:
         body = pad(left_ch.body) if left_ch.body else pad(right_ch.body)
         grips = [[lg[k][0], rg[k][1]] for k in range(n)]
         meta = dict(left_ch.metadata)
+        # 12-03：原来整份复制左手块的 metadata，cartesian_path 只有左手块那么长；右手块更长时 Agent2Act 读
+        # path[arm][steps-1] 越界（IndexError，inference_backend_failed，回合直接判死：超市 r3 提篮走 / 双手抱箱）。
+        # 路径左手取左块、右手取右块，各自补齐到合成后的步数；只描述单臂编译过程的字段去掉
+        lp, rp = left_ch.metadata.get("cartesian_path"), right_ch.metadata.get("cartesian_path")
+        if isinstance(lp, dict) and isinstance(rp, dict) and lp.get("left") and rp.get("right"):
+            meta["cartesian_path"] = {"left": pad(lp["left"]), "right": pad(rp["right"])}
+        else:
+            meta.pop("cartesian_path", None)
+        for k in ("local_ik", "generated_endpoint", "motion_steps", "target_hold_steps"):
+            meta.pop(k, None)
         meta.update(compiler="skill:both_arms")
         return ActionChunk(left_ch.kind, left_ch.frame, left_ch.dt_s, la, ra, grips, meta, body, [])
 
@@ -620,6 +634,16 @@ def _strict_check(wps):
         if "navigate_to" in w:
             continue
         if "base_move" in w and ALLOW_BASE_MOVE:
+            bm = w["base_move"]
+            try:
+                dist = math.hypot(float(bm[0]), float(bm[1]))
+            except Exception:
+                dist = 0.0
+            if BASE_MOVE_MAX_M > 0 and dist > BASE_MOVE_MAX_M + 1e-6:
+                raise ContractError(
+                    f"skill track: base_move is only for small base corrections (at most {BASE_MOVE_MAX_M:.2f} m per "
+                    f"waypoint, got {dist:.2f} m). Use navigate_to to drive further (it plans around obstacles and "
+                    "limits speed).")
             continue
         raw = sorted(set(w) & {"left_pose", "right_pose", "waist_yaw", "grippers", "base_move"})
         if raw:
@@ -630,8 +654,37 @@ def _strict_check(wps):
                 + ". A waypoint with only duration_s waits in place.")
 
 
+def _check_chunk_meta(ch):
+    """技能拼出来的动作块：metadata 里的逐步末端路径（cartesian_path）短于块的步数时去掉（Agent2Act 跟踪反馈按
+    path[arm][steps-1] 取，短了就抛异常、整回合判死）。只去掉对不上的诊断信息，不改动作本身。"""
+    path = (ch.metadata or {}).get("cartesian_path")
+    if path is None:
+        return
+    ok = isinstance(path, dict) and all(isinstance(path.get(a), list) and len(path[a]) >= ch.steps for a in ("left", "right"))
+    if not ok:
+        ch.metadata.pop("cartesian_path", None)
+        ch.metadata.pop("generated_endpoint", None)
+        _log(event="chunk_meta_dropped", what="cartesian_path", steps=ch.steps,
+             path_len={a: len(path.get(a) or []) for a in ("left", "right")} if isinstance(path, dict) else None)
+
+
+class _ExcToSkillLog(logging.Handler):
+    """Agent2Act 服务端 logger.exception 的堆栈进 SKILL_LOG（它自己的 JSON 日志只留 exception_type，12-03 超市 r3 两个回合
+    inference_backend_failed（ValueError / IndexError）查不到出处）。"""
+
+    def emit(self, record):
+        if record.exc_info:
+            import traceback
+            try:
+                _log(event="server_exception", message=record.getMessage(),
+                     traceback="".join(traceback.format_exception(*record.exc_info))[-6000:])
+            except Exception:                                   # noqa: BLE001
+                pass
+
+
 def _patch():
     global STATE
+    logging.getLogger("agent2act.service.server").addHandler(_ExcToSkillLog())
     a2a_cfg = _argv_config()
     nav = _load_nav() if os.environ.get("SKILL_NAV", "1") != "0" else None
     if nav is not None:
@@ -832,6 +885,7 @@ def _patch():
             if ch is not None:
                 _hold_base(job, ch)
                 job.sim_steps = getattr(job, "sim_steps", 0) + ch.steps
+                _check_chunk_meta(ch)
                 ch.metadata.update(sequence=self.sequence, mode="motion", planner_status="continue",
                                    issued_steps=ch.steps, generated_steps=ch.steps, skill=job.name)
                 self._last_issued = ch

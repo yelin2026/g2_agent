@@ -1,0 +1,167 @@
+{
+ "scene": "genie sandbox store + work table (return_juice_tbl / _thr)",
+ "map": "configs/nav/maps/sandbox_store",
+ "_doc": "tools/nav/make_store_places.py 生成（12-03）：每件家具正面一个站位（底盘中心离台边约 0.5 m、车头朝家具，栅格上净空 >= 0.37 m）。不是任务的参考站位：到了以后用 base_move 微调。yaw 单位度。",
+ "places": {
+  "checkout_counter": {
+   "pose": [
+    2.3,
+    -1.343,
+    -90.0
+   ],
+   "desc": "in front of the checkout counter (cash register, items for checkout lie on it), facing it",
+   "aliases": [
+    "checkout",
+    "checkout area",
+    "cashier"
+   ]
+  },
+  "north_wall_shelf_1": {
+   "pose": [
+    -2.5,
+    3.058,
+    90.0
+   ],
+   "desc": "in front of north-wall shelf bay 1 (west end of the north wall), facing it",
+   "aliases": []
+  },
+  "north_wall_shelf_2": {
+   "pose": [
+    -0.97,
+    3.058,
+    90.0
+   ],
+   "desc": "in front of north-wall shelf bay 2, facing it",
+   "aliases": []
+  },
+  "north_wall_shelf_3": {
+   "pose": [
+    0.83,
+    3.058,
+    90.0
+   ],
+   "desc": "in front of north-wall shelf bay 3, facing it",
+   "aliases": []
+  },
+  "north_wall_shelf_4": {
+   "pose": [
+    2.11,
+    3.058,
+    90.0
+   ],
+   "desc": "in front of north-wall shelf bay 4 (east end of the north wall), facing it",
+   "aliases": []
+  },
+  "central_gondola_west_north": {
+   "pose": [
+    -1.45,
+    1.328,
+    -0.0
+   ],
+   "desc": "west face of the central gondola shelf, north part, facing it",
+   "aliases": []
+  },
+  "central_gondola_west_middle": {
+   "pose": [
+    -1.45,
+    0.527,
+    -0.0
+   ],
+   "desc": "west face of the central gondola shelf, middle part, facing it",
+   "aliases": []
+  },
+  "central_gondola_west_south": {
+   "pose": [
+    -1.45,
+    -0.733,
+    -0.0
+   ],
+   "desc": "west face of the central gondola shelf, south part, facing it",
+   "aliases": []
+  },
+  "central_gondola_east_north": {
+   "pose": [
+    0.29,
+    1.768,
+    -180.0
+   ],
+   "desc": "east face of the central gondola shelf, north part, facing it",
+   "aliases": []
+  },
+  "central_gondola_east_middle": {
+   "pose": [
+    0.29,
+    0.527,
+    -180.0
+   ],
+   "desc": "east face of the central gondola shelf, middle part, facing it",
+   "aliases": []
+  },
+  "central_gondola_east_south": {
+   "pose": [
+    0.29,
+    -0.732,
+    -180.0
+   ],
+   "desc": "east face of the central gondola shelf, south part, facing it",
+   "aliases": []
+  },
+  "west_wall_rack": {
+   "pose": [
+    -2.59,
+    0.698,
+    -180.0
+   ],
+   "desc": "in front of the rack on the west wall (north part), facing it",
+   "aliases": []
+  },
+  "east_aisle_rack": {
+   "pose": [
+    2.51,
+    -0.263,
+    -180.0
+   ],
+   "desc": "in front of the rack in the east aisle, facing it",
+   "aliases": []
+  },
+  "south_wall_shelf": {
+   "pose": [
+    0.14,
+    -3.183,
+    -90.0
+   ],
+   "desc": "in front of the low shelf on the south wall, facing it",
+   "aliases": []
+  },
+  "southwest_corner_counter": {
+   "pose": [
+    -2.17,
+    -3.143,
+    -180.0
+   ],
+   "desc": "in front of the counter in the south-west corner, facing it",
+   "aliases": []
+  },
+  "southeast_corner_shelf": {
+   "pose": [
+    3.0,
+    -3.422,
+    -90.0
+   ],
+   "desc": "in front of the shelf in the south-east corner, facing it",
+   "aliases": []
+  },
+  "work_table": {
+   "pose": [
+    -0.81,
+    -2.203,
+    -90.0
+   ],
+   "desc": "in front of the free-standing work table (waist high, south of the central gondola), facing it",
+   "aliases": [
+    "table",
+    "work table area"
+   ]
+  }
+ }
+}

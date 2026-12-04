@@ -15,7 +15,7 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         lines.append(
             "In this benchmark you control the robot ONLY through atomic skills. Direct end-effector poses "
             "(left_pose / right_pose), waist_yaw and raw gripper commands are rejected"
-            + ("; base_move remains available for small base corrections." if allow_base_move else ".")
+            + ("; base_move remains available for small base corrections (at most 0.3 m per waypoint; use navigate_to for anything longer)." if allow_base_move else ".")
         )
     lines += [
         "A motion decision whose waypoints are skills, each waypoint exactly one {\"<skill>\": {arguments}}, runs those "

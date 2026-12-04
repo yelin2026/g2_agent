@@ -45,6 +45,13 @@ from navigation.sources import ObstacleSource, TruthLocalizer, TruthObstacles, c
 
 MAP = os.environ.get("NAV_MAP") or str(CODE / "configs/nav/maps/kosmo_teahouse")
 PLACES = Places.load(os.environ.get("NAV_PLACES") or CODE / "configs/nav/places/kosmo_teahouse.json")
+# 任务指令里说的“地图上给出的目标点”（12-03：超市 GOTO_POINT / 过门槛 BMK 的指令写“走到地图上的目标点”，但原来模型拿不到这个点）。
+# NAV_GOAL_POINT="x,y,yaw_deg"（地图 / 世界系，yaw 可写 none），由 p110_a2a_episode.sh 从清单的 goal_stance 给
+_gp = [v.strip() for v in os.environ.get("NAV_GOAL_POINT", "").split(",") if v.strip()]
+GOAL_POINT = None
+if len(_gp) >= 2:
+    GOAL_POINT = (float(_gp[0]), float(_gp[1]),
+                  None if len(_gp) < 3 or _gp[2].lower() in ("none", "null", "") else math.radians(float(_gp[2])))
 TARGETS = os.environ.get("BMK_TARGET_FILE", "")
 LOG = os.environ.get("NAV_LOG", "")
 TUCK = os.environ.get("NAV_TUCK", "1") != "0"
@@ -79,6 +86,9 @@ it is done. <goal> is one of:
                     facing it); {"place": "<name>", "yaw_deg": <world heading>} overrides the final heading;
   [forward_m, left_m, yaw_rad] — a target relative to the CURRENT base pose, in the current base_link frame
                     (same convention as base_move, but any distance; the skill finds the way around obstacles).
+  {"x": <m>, "y": <m>, "yaw_deg": <world heading or null>} — a pose on the store map (same frame as
+                    navigation.pose_world);
+  "goal_point"    — when navigation.goal_point is present: the goal point the task instruction refers to.
 The waypoint may also carry grippers (keep a grasp closed while carrying). While the skill runs you are not
 asked for decisions; afterwards recent_events contains a "navigation_finished" event with status arrived or
 failed, the reason and the remaining error. navigation.pose_world is the base pose on the store map
@@ -131,6 +141,15 @@ class NavState:
     def pose(self):
         return self.loc.pose() if self.loc else None
 
+    def _goal_point_ctx(self, p):
+        x, y, yaw = GOAL_POINT
+        e = {"pose_world": [round(x, 3), round(y, 3), None if yaw is None else round(math.degrees(yaw), 1)],
+             "desc": "the goal point given on the map for this task (navigate_to \"goal_point\" drives there)"}
+        if p is not None:
+            e["distance_m"] = round(math.hypot(x - p[0], y - p[1]), 2)
+            e["bearing_deg"] = round(math.degrees(wrap(math.atan2(y - p[1], x - p[0]) - p[2])), 1)
+        return e
+
     def context(self):
         """给模型看的导航上下文（放进 base_control.navigation）。"""
         p = self.pose()
@@ -144,9 +163,12 @@ class NavState:
             places.append(e)
         out = {"skill_waypoint": "navigate_to", "places": places,
                "goal_forms": ["\"<place name>\"", "{\"place\": \"<name>\", \"yaw_deg\": <world heading>}",
+                              "{\"x\": <m>, \"y\": <m>, \"yaw_deg\": <world heading|null>} on the store map",
+                              *(["\"goal_point\""] if GOAL_POINT is not None else []),
                               "[forward_m, left_m, yaw_rad] relative to the current base pose"],
                "pose_world": None if p is None else [round(p[0], 3), round(p[1], 3), round(math.degrees(p[2]), 1)],
                "holding_object": bool(self.held()),
+               **({"goal_point": self._goal_point_ctx(p)} if GOAL_POINT is not None else {}),
                "last_result": self.last}
         return out
 
@@ -247,6 +269,17 @@ class NavJob:
 def _resolve_goal(goal, pose):
     """navigate_to 的目标 → (世界系 (x, y, yaw|None), 标签)。"""
     from agent2act.domain.models import ContractError
+    if isinstance(goal, str) and goal.strip().lower().replace(" ", "_") == "goal_point":
+        if GOAL_POINT is None:
+            raise ContractError("navigate_to: this task has no navigation.goal_point")
+        return GOAL_POINT, "goal_point"
+    if isinstance(goal, dict) and "x" in goal and "y" in goal and "place" not in goal:
+        try:
+            x, y = float(goal["x"]), float(goal["y"])
+            yaw = None if goal.get("yaw_deg") is None else math.radians(float(goal["yaw_deg"]))
+        except (TypeError, ValueError):
+            raise ContractError("navigate_to: {\"x\": m, \"y\": m, \"yaw_deg\": deg|null} needs numbers")
+        return (x, y, yaw), f"map[{x:.2f},{y:.2f}]"
     if isinstance(goal, str) or (isinstance(goal, dict) and "place" in goal):
         name = goal if isinstance(goal, str) else goal["place"]
         r = PLACES.resolve(str(name))
@@ -264,7 +297,8 @@ def _resolve_goal(goal, pose):
             raise ContractError(f"navigate_to: relative goal farther than {MAX_REL_M} m")
         x, y, yaw = compose(pose, [float(v) for v in goal])
         return (x, y, yaw), f"relative[{goal[0]:.2f},{goal[1]:.2f},{goal[2]:.2f}]"
-    raise ContractError("navigate_to must be a place name, {\"place\": name, \"yaw_deg\": deg} or [forward_m, left_m, yaw_rad]")
+    raise ContractError("navigate_to must be a place name, {\"place\": name, \"yaw_deg\": deg}, {\"x\": m, \"y\": m, \"yaw_deg\": deg}, "
+                        "\"goal_point\" or [forward_m, left_m, yaw_rad]")
 
 
 def _check_base_move(observation, bm):

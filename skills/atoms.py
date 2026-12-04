@@ -316,7 +316,7 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
     if name == "move_both_hands":
         d = _range(_num(args.get("distance_m", 0.10), "distance_m"), 0.005, 0.60, "distance_m")
         dr = _dir_spec(args.get("direction", "up"), "direction")
-        if dr in ("advance", "retreat"):
+        if isinstance(dr, str) and dr in ("advance", "retreat"):
             raise SkillFailure("invalid_args", "move_both_hands direction must be a base_link direction")
         return {"dir": dr, "distance": d}
     if name == "look_at":
@@ -339,7 +339,7 @@ def resolve_atom(ctx, obs, name: str, args: Any, seq: list) -> dict:
         if not _seq_holding(seq, ctx, obs, arm):
             raise SkillFailure("not_holding", f"insert needs an object held in the {arm} gripper")
         dr = _dir_spec(args.get("direction", "down"), "direction")
-        if dr in ("advance", "retreat"):
+        if isinstance(dr, str) and dr in ("advance", "retreat"):
             axis = None
         else:
             axis = _dir_vec(dr, None)
