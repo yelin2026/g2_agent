@@ -512,3 +512,35 @@ def test_set_posture_height_and_lean():
     assert job.steps[0]["hip_height_m"] == pytest.approx(0.144 + 0.74 * math.cos(0.85) - 0.12, abs=1e-3)
     job = run_seq(ctx, w, [("set_posture", {"height_delta_m": -0.15})])  # 比最低还低：越界
     assert job.result["reason"] == "out_of_range"
+
+
+def _snap_pt(mm):
+    from skills.geometry import Camera, DepthImage
+    h, w = mm.shape
+    cam = Camera({"width": w, "height": h, "fx": 400.0, "fy": 400.0, "cx": w / 2, "cy": h / 2}, np.eye(4))
+    d = DepthImage(w, h, mm.astype(np.uint16).ravel())
+    u, v = 52.0, 50.0
+    return {"form": "pixel", "_cam": cam, "_depth": d, "_uv_depth": (u, v), "pixel_source": [u, v],
+            "depth_m": d.sample(u, v, radius=2), "p": cam.backproject(u, v, d.sample(u, v, radius=2))}
+
+
+class _SnapCtx:
+    cfg = L.SkillConfig()
+
+
+def test_snap_to_front_moves_point_onto_handle_bar():
+    mm = np.full((100, 100), 1000.0)
+    mm[:, 47:50] = 980.0                                  # 把手竖杆：比门板近 2 cm，模型像素 (52, 50) 稍微点偏落在门板上
+    pt = _snap_pt(mm)
+    assert pt["depth_m"] == pytest.approx(1.0)
+    snap = L.snap_to_front(_SnapCtx(), pt)
+    assert snap is not None and snap["moved_m"] == pytest.approx(0.02, abs=1e-3)
+    assert snap["p"][2] == pytest.approx(0.98, abs=1e-3)   # 相机系 z（外参单位阵）= 把手正面的深度
+
+
+def test_snap_to_front_ignores_far_foreground_and_flat_surface():
+    mm = np.full((100, 100), 1000.0)
+    mm[:, 47:50] = 900.0                                  # 近 10 cm：别的东西挡在前面，不吸
+    assert L.snap_to_front(_SnapCtx(), _snap_pt(mm)) is None
+    assert L.snap_to_front(_SnapCtx(), _snap_pt(np.full((100, 100), 1000.0))) is None   # 平的门面：不动
+    assert L.snap_to_front(_SnapCtx(), {"form": "base", "p": np.zeros(3)}) is None        # 给的是 base 坐标（参考解）：不动
