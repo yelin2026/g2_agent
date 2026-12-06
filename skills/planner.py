@@ -74,6 +74,10 @@ class ArmPlanner:
         self.elbow_min_y, self.joint_margin = elbow_min_y, joint_margin
         self.extra_margin = {int(k): float(v) for k, v in (extra_margin or {}).items()}
         self.rng = random.Random(rng_seed)
+        # quick_ik(end_pose7, q14, side) -> q14：随机初值用的“快”逆解（12-06：Agent2Act 数值逆解解不出时会从扰动初值再重启 3 次，
+        # 一次失败 ~0.25 s；随机初值本来就有 60 个，重启是重复搜索。不重启时一个转角的 61 个初值 15.9 → 3.9 s（解不出），
+        # 解出的分支数 18–30 → 19–21）。没给就和 ik 一样。当前姿态那个初值、直线反解的每一步仍用 ik
+        self.quick_ik: Optional[Callable] = None
 
     def sl(self, side):
         return slice(0, self.n) if side == "left" else slice(self.n, 2 * self.n)
@@ -91,9 +95,10 @@ class ArmPlanner:
                 return f"elbow tucked in (|y| {abs(y):.3f} m < {self.elbow_min_y})"
         return None
 
-    def solve(self, tcp, rot, seed, side):
+    def solve(self, tcp, rot, seed, side, quick=False):
+        ik = self.quick_ik if quick and self.quick_ik is not None else self.ik
         try:
-            q = list(self.ik(end_pose_for_tcp(tcp, rot, self.tcp_offset[side]), list(seed), side))
+            q = list(ik(end_pose_for_tcp(tcp, rot, self.tcp_offset[side]), list(seed), side))
         except Exception as e:
             raise PlanError(f"IK: {e}"[:200])
         bad = self.violation(q, side)
@@ -178,9 +183,9 @@ class ArmPlanner:
             seeds.append(q)
         pa, Ra = poses[anchor]
         cands, seen, errs = [], set(), []
-        for seed in seeds:
+        for si, seed in enumerate(seeds):
             try:
-                qa = self.solve(pa, Ra, seed, side)
+                qa = self.solve(pa, Ra, seed, side, quick=si > 0)
             except PlanError as e:
                 errs.append(str(e)[:80])
                 continue
@@ -242,9 +247,9 @@ class ArmPlanner:
             q[s] = [self.rng.uniform(lo + 0.05, hi - 0.05) for lo, hi in self.limits[s]]
             seeds.append(q)
         out, seen = [], set()
-        for seed in seeds:
+        for si, seed in enumerate(seeds):
             try:
-                q = self.solve(g, rot, seed, side)
+                q = self.solve(g, rot, seed, side, quick=si > 0)
             except PlanError:
                 continue
             key = tuple(round(v, 1) for v in q[s])

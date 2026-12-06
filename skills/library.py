@@ -101,6 +101,8 @@ class SkillConfig:
     # （父进程按串行顺序给每个候选切好随机数状态）。逆解是 Agent2Act 的纯 Python 数值解，解不出时一次 ~70 s 搜满预算
     # （12-05 商超 56 回合：87 次、占技能墙钟 22%）。环境变量 SKILL_PLAN_WORKERS 覆盖；<= 1 = 串行（原来的做法）
     plan_workers: int = 6
+    # 随机初值的逆解不做内部扰动重启（Agent2Act NumericalIK.restarts 缺省 3）；-1 = 和原来一样重启（skills/planner.quick_ik）
+    plan_seed_ik_restarts: int = 0
     via_above_m: float = 0.08          # 预抓取点上方再加的进入点
     contact_tol_m: float = 0.07        # 最后贴上物体 / 把手那一步允许差多少（接触是正常的）
     door_elbow_min_y: float = 0.08     # 水平接近（开门抓把手、侧抓）时肘部离躯干中线的下限（17 cm 时 K01 5 个布局都解不出）

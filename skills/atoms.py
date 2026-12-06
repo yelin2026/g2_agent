@@ -496,6 +496,9 @@ _FORK_TASK: Optional[Callable] = None
 def _run_forked(i):
     # 子进程里不写 Agent2Act 的请求追踪（逆解失败诊断 record_artifact）：写入器是父进程这个请求的，fork 后可能和父进程
     # 别的线程抢同一个文件；串行时这些诊断每次规划也有几百条，并行时省掉
+    import signal
+    # Agent2Act 的 CLI 把 SIGTERM 换成抛 KeyboardInterrupt，子进程继承了，Pool.terminate() 时每个子进程打一串栈（12-06）
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     try:
         from agent2act.adapters import telemetry
         telemetry._writer.set(None)
@@ -524,14 +527,15 @@ def _parallel_attempts(tasks, run, workers, deadline):
     pool = mp.get_context("fork").Pool(min(workers, len(tasks)))
     try:
         rs = [pool.apply_async(_run_forked, (i,)) for i in range(len(tasks))]
+        # 到点前跑完的都收（不按顺序等：前面一个没跑完时后面跑完的也要）
+        while _time.monotonic() < deadline and not all(r.ready() for r in rs):
+            _time.sleep(0.05)
         for i, r in enumerate(rs):
-            left = deadline - _time.monotonic()
-            if left <= 0:
-                break
-            try:
-                out[i] = r.get(timeout=left)
-            except mp.TimeoutError:
-                break
+            if r.ready():
+                try:
+                    out[i] = r.get(timeout=0)
+                except Exception as e:
+                    out[i] = (None, [f"worker: {e}"[:120]])
     finally:
         pool.terminate()
         pool.join()

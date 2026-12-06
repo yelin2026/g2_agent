@@ -80,3 +80,20 @@ def test_unreachable_parallel_is_faster_than_serial(monkeypatch):
             _plan(0.5, workers=w, ik=ik, plan_budget_s=60.0)
         t.append(time.monotonic() - t0)
     assert t[1] < t[0] * 0.6, t
+
+
+def test_random_seeds_use_quick_ik_home_seed_uses_full_ik():
+    calls = {"full": 0, "quick": 0}
+
+    def full(pose, q, side):
+        calls["full"] += 1
+        return fake_ik(pose, q, side)
+
+    def quick(pose, q, side):
+        calls["quick"] += 1
+        return fake_ik(pose, q, side)
+    pl = ArmPlanner(full, fake_elbow, LIM, {"right": [0, 0, 0.1], "left": [0, 0, 0.1]})
+    pl.quick_ik = quick
+    rot = np.diag([1.0, -1.0, -1.0])
+    pl.branches(np.array([0.5, -0.2, 0.9]), rot, [np.array([0.5, -0.2, 1.0])], [0.0] * 14, "right", n=10)
+    assert calls["quick"] == 10 and calls["full"] >= 1     # 当前姿态那个初值 + 直线反解每一步用完整逆解
