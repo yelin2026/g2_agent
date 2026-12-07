@@ -489,6 +489,60 @@ def _offsets(cfg, z):
     return out
 
 
+# ---- reach 候选并行（12-06）：fork 出的子进程继承父进程里的规划器和闭包，只按序号跑候选；函数不用 pickle
+_FORK_TASK: Optional[Callable] = None
+
+
+def _run_forked(i):
+    # 子进程里不写 Agent2Act 的请求追踪（逆解失败诊断 record_artifact）：写入器是父进程这个请求的，fork 后可能和父进程
+    # 别的线程抢同一个文件；串行时这些诊断每次规划也有几百条，并行时省掉
+    import signal
+    # Agent2Act 的 CLI 把 SIGTERM 换成抛 KeyboardInterrupt，子进程继承了，Pool.terminate() 时每个子进程打一串栈（12-06）
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        from agent2act.adapters import telemetry
+        telemetry._writer.set(None)
+    except Exception:
+        pass
+    return _FORK_TASK(i)
+
+
+def _plan_workers(cfg) -> int:
+    import os
+    v = os.environ.get("SKILL_PLAN_WORKERS")
+    try:
+        return int(v) if v not in (None, "") else int(getattr(cfg, "plan_workers", 1))
+    except ValueError:
+        return 1
+
+
+def _parallel_attempts(tasks, run, workers, deadline):
+    """tasks 里每个候选在 fork 子进程里跑 run(i)（返回 (结果或 None, 错误列表)），到 deadline（monotonic）为止。
+    返回 [(结果, 错误) 或 None（没跑完）]，顺序同 tasks。子进程到点直接杀掉（Pool.terminate）。"""
+    import multiprocessing as mp
+    import time as _time
+    global _FORK_TASK
+    _FORK_TASK = run
+    out = [None] * len(tasks)
+    pool = mp.get_context("fork").Pool(min(workers, len(tasks)))
+    try:
+        rs = [pool.apply_async(_run_forked, (i,)) for i in range(len(tasks))]
+        # 到点前跑完的都收（不按顺序等：前面一个没跑完时后面跑完的也要）
+        while _time.monotonic() < deadline and not all(r.ready() for r in rs):
+            _time.sleep(0.05)
+        for i, r in enumerate(rs):
+            if r.ready():
+                try:
+                    out[i] = r.get(timeout=0)
+                except Exception as e:
+                    out[i] = (None, [f"worker: {e}"[:120]])
+    finally:
+        pool.terminate()
+        pool.join()
+        _FORK_TASK = None
+    return out
+
+
 def plan_reach_group(ctx, obs, R, followers):
     """reach + 跟随动作整串联合规划。候选按顺序试：模型给的点 × 绕接近方向的转角（先严格、再放宽进入时的下探门限）→
     都不行才在点附近 ±1–2 cm 偏移（少几个转角、少一些初值）。返回 {"rot", "yaw", "offset", "entry", "via_rows",
@@ -548,6 +602,7 @@ def plan_reach_group(ctx, obs, R, followers):
     def over(limit):
         return _time.monotonic() - t0 > limit
 
+
     def best_of(found):
         return min(found, key=lambda p: (p["tier"] != "strict", p["cost"]))
 
@@ -571,6 +626,53 @@ def plan_reach_group(ctx, obs, R, followers):
                                    tried=["0 candidate arm configurations (IK: the gripper centre cannot reach this point)"],
                                    planning_s=round(_time.monotonic() - t0, 1),
                                    _fast_fail=True, _position_miss_m=round(miss, 3))   # 下划线开头：只进技能日志，不给模型
+    workers = _plan_workers(cfg)
+    # cuRobo 进入（GPU、带状态）不能在 fork 子进程里用 → 开 cuRobo 时串行
+    if workers > 1 and pl.free_path is None:
+        import random as _random
+
+        def run_parallel(cands):
+            """cands = [(偏移, 转角, 姿态, 初值数)]。每个候选的随机初值和串行时一样：父进程按顺序给每个候选存一份随机数
+            状态，再按它要用的随机数个数往后推（plan_poses 每个初值对一只手的每个关节取一个随机数）。"""
+            states = []
+            for off, y, rk, n in cands:
+                states.append(pl.rng.getstate())
+                for _ in range(n * pl.n):
+                    pl.rng.random()
+
+            def run(i):
+                off, y, rk, n = cands[i]
+                pl.rng = _random.Random()
+                pl.rng.setstate(states[i])
+                del errs[:]
+                p = attempt(off, y, rk, n)
+                return p, list(errs)
+
+            res = _parallel_attempts(cands, run, workers, t0 + cfg.plan_budget_s)
+            for r in res:
+                if r is not None:
+                    errs.extend(r[1])
+            if any(r is None for r in res):
+                errs.append(f"planning budget {cfg.plan_budget_s:.0f} s used up")
+            return [r[0] if r is not None else None for r in res]
+
+        # 1. 模型给的点本身：所有转角一起解，取严格档优先、关节距离最小的（串行时不受时间截断的结果）
+        rots = sorted(_reach_rotations(cfg, R), key=lambda yr: rotation_angle(cur_rot, yr[1]))
+        found = [p for p in run_parallel([(zero, y, rk, cfg.plan_seeds) for y, rk in rots]) if p]
+        if found:
+            return best_of(found)
+        # 2. 点附近 ±1–2 cm：按串行的顺序取第一个解得出的
+        if not over(cfg.plan_budget_s):
+            cands = [(off, y, rk, cfg.cand_offset_seeds) for off in _offsets(cfg, R["z"])
+                     for y, rk in _reach_rotations(cfg, R, cfg.cand_offset_yaw_step_deg)]
+            for p in run_parallel(cands) if cands else []:
+                if p:
+                    return p
+        P = R["contact"]
+        raise SkillFailure("ik_unreachable", f"reach: no collision-free configuration of the {arm} arm reaches "
+                           f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and then carries out the following "
+                           f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4],
+                           planning_s=round(_time.monotonic() - t0, 1), _plan_workers=workers)
     # 1. 模型给的点本身：转角按离当前夹爪姿态从近到远试；有了严格档的解、又超过 plan_good_enough_s 就不再试；总预算 plan_budget_s
     rots = sorted(_reach_rotations(cfg, R), key=lambda yr: rotation_angle(cur_rot, yr[1]))
     found = []

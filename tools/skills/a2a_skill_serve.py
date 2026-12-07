@@ -407,6 +407,17 @@ class A2ACtx:
         def ik(pose, q, side):
             return ex.ik.solve(pose, list(q), body, side)
 
+        def quick_ik(pose, q, side):
+            # 随机初值：不做 Agent2Act 逆解内部的扰动重启（skills/planner.ArmPlanner.quick_ik）
+            keep = getattr(ex.ik, "restarts", None)
+            if keep is None:
+                return ik(pose, q, side)
+            ex.ik.restarts = self.cfg.plan_seed_ik_restarts
+            try:
+                return ik(pose, q, side)
+            finally:
+                ex.ik.restarts = keep
+
         def elbow(q, side):
             if fk is None:
                 return None
@@ -425,6 +436,8 @@ class A2ACtx:
                         n_arm=len(self.spec.left_joints), elbow_min_y=c.elbow_min_y,
                         joint_margin=c.plan_joint_margin, extra_margin=c.ik_joint_margin)
         pl.tcp_pos = tcp_pos if fk is not None else None                # reach 快速失败（skills/atoms.plan_reach_group）
+        if c.plan_seed_ik_restarts >= 0:
+            pl.quick_ik = quick_ik
         return pl
 
     # ---- 身体（set_posture）：body 关节 = 升降 / 前倾 / 侧倾 / 转腰（Agent2Act 的路点只开放 waist_yaw，这里直接给 body 行）
