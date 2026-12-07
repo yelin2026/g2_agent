@@ -712,17 +712,28 @@ def _group_reachable(ctx, obs, R, followers) -> bool:
         q = list(home)
         q[s] = [pl.rng.uniform(lo + 0.05, hi - 0.05) for lo, hi in pl.limits[s]]
         seeds.append(q)
-    for _, rk in _reach_rotations(ctx.cfg, R):
-        pre = np.asarray(R["pre"], float)
-        ok = True
+    rots = [rk for _, rk in _reach_rotations(ctx.cfg, R)]
+    pre = np.asarray(R["pre"], float)
+
+    def rot_ok(rk) -> bool:
         for p, r in [(pre, rk)] + _follower_poses(pre, rk, followers):
             pose = end_pose_for_tcp(p, r, ctx.cfg.tcp_offset[R["arm"]])
             if not any(_ik_ok(pl, pose, sd, R["arm"]) for sd in seeds):
-                ok = False
-                break
-        if ok:
+                return False
+        return True
+
+    # 12-07：规划失败后的这一步（每个候选转角 × 整串位姿 × 11 个初值的完整逆解）在 n27 剖析里占技能服务 88% 的时间，
+    # 一次 ik_unreachable 约 30 s。结果只是“有没有一个转角整串都有逆解”，各转角互不相关、逆解确定 → 按转角在 fork
+    # 子进程里并行算（plan_workers，同 reach 候选并行），结果和串行一样；子进程没按时算完的转角回到本进程补算
+    workers = _plan_workers(ctx.cfg)
+    if workers > 1 and len(rots) > 1 and getattr(pl, "free_path", None) is None:
+        import time as _time
+        res = _parallel_attempts(rots, lambda i: (rot_ok(rots[i]), []), workers,
+                                 _time.monotonic() + float(getattr(ctx.cfg, "plan_budget_s", 60.0)) * 5)
+        if any(r is not None and r[0] for r in res):
             return True
-    return False
+        return any(rot_ok(rk) for rk, r in zip(rots, res) if r is None)
+    return any(rot_ok(rk) for rk in rots)
 
 
 def _ik_ok(pl, pose, seed, side) -> bool:
