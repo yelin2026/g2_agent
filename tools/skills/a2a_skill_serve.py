@@ -305,11 +305,35 @@ class A2ACtx:
             s = list(q0)
             s[sl] = [rng.uniform(lo + 0.05, hi - 0.05) for lo, hi in lims[sl]]
             seeds.append(s)
-        best = None
-        for seed in seeds:
+        def _solve(seed):
             try:
-                q = ex.ik.solve(target, list(seed), body, side)
+                return list(ex.ik.solve(target, list(seed), body, side))
             except ContractError:
+                return None
+
+        # 49 个初值的逆解互不相关、逆解本身确定（数值 IK 自带固定种子的重启）：在 fork 子进程里分组并行算（同 reach 候选并行，
+        # plan_workers / SKILL_PLAN_WORKERS），全部算完后按原来的初值顺序、原来的规则挑 —— 和串行逐位相同。
+        # 12-07 n27 最终集：low 档 302 次 ik_unreachable 每次约 101 s，其中约 40 s 在这里串行。子进程没按时算完的组回到本进程补算
+        workers = A._plan_workers(self.cfg)
+        if workers > 1 and not CUROBO and len(seeds) > 1:
+            import time as _time
+            groups = [list(range(k, len(seeds), workers)) for k in range(min(workers, len(seeds)))]
+            res = A._parallel_attempts(groups, lambda g: ([(i, _solve(seeds[i])) for i in groups[g]], []), workers,
+                                       _time.monotonic() + float(os.environ.get("SKILL_MULTISEED_DEADLINE_S", "300")))
+            sols, done = [None] * len(seeds), set()
+            for r in res:
+                if r and r[0]:
+                    for i, q in r[0]:
+                        sols[i] = q
+                        done.add(i)
+            for i in range(len(seeds)):
+                if i not in done:
+                    sols[i] = _solve(seeds[i])
+        else:
+            sols = [_solve(seed) for seed in seeds]
+        best = None
+        for q in sols:
+            if q is None:
                 continue
             margin = min(min(v - lo, hi - v) for v, (lo, hi) in zip(q[sl], lims[sl]))
             if margin < 0.03 or self._margin_ok(q[sl], side):
