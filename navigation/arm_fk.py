@@ -17,6 +17,19 @@ LEFT_JOINTS = [f"idx2{i}_arm_l_joint{i}" for i in range(1, 8)]
 RIGHT_JOINTS = [f"idx6{i}_arm_r_joint{i}" for i in range(1, 8)]
 BODY_JOINTS = [f"idx0{i}_body_joint{i}" for i in range(1, 6)]
 
+# 各机型的关节 / 连杆名（skills/robot.py 的 SKILL_ROBOT）。arm_points 每条手臂的点列：第 3 个（下标 2）是肘部，最后一个是夹爪中心
+_G1_ARM = ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw")
+ARM_PROFILES = {
+    "g2crsb90d": {"left": LEFT_JOINTS, "right": RIGHT_JOINTS, "body": BODY_JOINTS,
+                  "links": lambda s: [f"arm_{s[0]}_link{i}" for i in range(2, 8)] + [f"arm_{s[0]}_end_link"],
+                  "tcp_link": lambda s: f"gripper_{s[0]}_center_link", "tcp_from": None},
+    # G1：Agent2FootAct robots/g1_dex1/g1_dex1_fixed.urdf（base_link = 骨盆）；夹爪中心 = {side}_ee_link +z 0.12 m（Dex1 指垫中心）
+    "g1_dex1": {"left": [f"left_{n}_joint" for n in _G1_ARM], "right": [f"right_{n}_joint" for n in _G1_ARM],
+                "body": ["waist_yaw_joint", "waist_roll_joint", "waist_pitch_joint"],
+                "links": lambda s: [f"{s}_{n}_link" for n in _G1_ARM[1:]] + [f"{s}_ee_link"],
+                "tcp_link": None, "tcp_from": (lambda s: f"{s}_ee_link", [0.0, 0.0, 0.12])},
+}
+
 
 def _rpy(r, p, y):
     cr, sr, cp, sp, cy, sy = math.cos(r), math.sin(r), math.cos(p), math.sin(p), math.cos(y), math.sin(y)
@@ -33,9 +46,11 @@ def _axis_rot(axis, q):
 
 
 class UrdfFK:
-    def __init__(self, path: str | Path, root: str = "base_link"):
+    def __init__(self, path: str | Path, root: str = "base_link", robot: str = "g2crsb90d"):
         tree = ET.parse(str(path)).getroot()
         self.root = root
+        self.robot = robot
+        self.prof = ARM_PROFILES[robot]
         self.joints = {}
         self.parent_of = {}
         for j in tree.findall("joint"):
@@ -76,24 +91,37 @@ class UrdfFK:
             cache[link] = (p, R)
             return cache[link]
 
+        self._last_cache = cache
         return {l: pose(l)[0] for l in links}
 
     def arm_points(self, arm: Sequence[float], body: Sequence[float]) -> Dict[str, List[np.ndarray]]:
-        """两条手臂各连杆原点 + 夹爪中心（base_link 系 xyz）。arm：左 7 + 右 7，body：5 个躯干关节。"""
-        q = dict(zip(LEFT_JOINTS + RIGHT_JOINTS + BODY_JOINTS, list(arm) + list(body)))
+        """两条手臂各连杆原点 + 夹爪中心（base_link 系 xyz）。arm：左 7 + 右 7，body：躯干关节（G2 5 个，G1 腰 3 个）。"""
+        pr = self.prof
+        q = dict(zip(list(pr["left"]) + list(pr["right"]) + list(pr["body"]), list(arm) + list(body)))
         out = {}
-        for side, s in (("left", "l"), ("right", "r")):
-            links = [f"arm_{s}_link{i}" for i in range(2, 8)] + [f"arm_{s}_end_link"]
-            links = [l for l in links if l in self.joints]
-            for extra in (f"gripper_{s}_center_link",):
-                if extra in self.joints:
-                    links.append(extra)
+        for side in ("left", "right"):
+            links = [l for l in pr["links"](side) if l in self.joints]
+            tl = pr["tcp_link"](side) if pr["tcp_link"] else None
+            if tl and tl in self.joints:
+                links.append(tl)
             pos = self.link_positions(q, links)
-            out[side] = [pos[l] for l in links]
+            pts = [pos[l] for l in links]
+            if pr["tcp_from"]:
+                fn, off = pr["tcp_from"]
+                p, R = self._last_cache[fn(side)]
+                pts.append(p + R @ np.asarray(off, float))
+            out[side] = pts
         return out
 
 
-def find_urdf(genie_sim_root: Optional[str] = None) -> Optional[Path]:
+def find_urdf(genie_sim_root: Optional[str] = None, robot: str = "g2crsb90d") -> Optional[Path]:
+    """SKILL_URDF 优先（G1 由回合脚本给 Agent2FootAct 的 URDF）；G2 再到 genie_sim 里找。"""
+    import os
+    u = os.environ.get("SKILL_URDF")
+    if u and Path(u).exists():
+        return Path(u)
+    if robot != "g2crsb90d":
+        return None
     for root in ([genie_sim_root] if genie_sim_root else []) + ["/workspace", str(Path.home() / "codes/genie_sim")]:
         p = Path(root) / G2_URDF_IN_GENIESIM
         if p.exists():

@@ -43,6 +43,10 @@ from skills import atoms as A  # noqa: E402
 from skills import library as L  # noqa: E402
 from skills.geometry import Camera, DepthImage  # noqa: E402
 from skills.instructions import SKILL_INSTRUCTIONS, skills_context  # noqa: E402
+from skills.robot import current as _robot  # noqa: E402
+
+# 机型（SKILL_ROBOT，skills/robot.py）：G2（缺省）/ G1（腿式，经 Agent2FootAct 的桥）
+ROBOT = _robot()
 
 LOG = os.environ.get("SKILL_LOG", "")
 STRICT = os.environ.get("SKILL_STRICT", "1") != "0"
@@ -101,7 +105,7 @@ def _argv_config() -> dict:
 
 
 def _load_cfg(a2a_cfg: dict) -> L.SkillConfig:
-    p = os.environ.get("SKILL_CONFIG") or str(CODE / "configs/skills/g2crsb90d.json")
+    p = os.environ.get("SKILL_CONFIG") or str(CODE / ROBOT.skill_config)
     d = json.load(open(p)) if os.path.exists(p) else {}
     cfg = L.SkillConfig.from_dict(d)
     ims = (a2a_cfg.get("planner") or {}).get("image_max_side")
@@ -161,8 +165,8 @@ def _urdf_fk():
     if not _FK:
         try:
             from navigation.arm_fk import UrdfFK, find_urdf
-            u = find_urdf()
-            _FK.append(UrdfFK(u) if u else None)
+            u = find_urdf(robot=ROBOT.name)
+            _FK.append(UrdfFK(u, robot=ROBOT.name) if u else None)
         except Exception:
             _FK.append(None)
     return _FK[0]
@@ -179,6 +183,7 @@ class SkillState:
         self.last = None
         self.t_issue = None
         self.mem = {}           # 原子操作跨决策的记忆（reach 看到的门面 / 目标点；skills/atoms.py）
+        self.image_sizes = {}   # 没有静态标定时（G1）：最近一帧观测里各相机的源分辨率（skills_context 的 image_sizes）
 
 
 STATE: SkillState = None
@@ -186,7 +191,8 @@ STATE: SkillState = None
 # 手臂技能执行时守住底盘：ActionChunk.base 缺省为空 = 不发底盘指令，底盘不受控，手臂一动就被带着转
 # （12-01 K02 L1 下抓途中底盘转了 -13°、L4 漂了 24°，手按出发时的底座系落到离橘子 18–24 cm 的台面上，合爪抓空）。
 # 每块都带 POSE_DELTA（相对块开始时的底盘位姿），把底盘拉回技能开始时的位姿；定位同导航（机器人自身位姿，不是场景真值）。
-BASE_HOLD = os.environ.get("SKILL_BASE_HOLD", "1") == "1"
+# G1（腿式）缺省不守：POSE_DELTA 到桥那边会变成 base_goal，机器人会迈步；站稳由全身控制器管
+BASE_HOLD = os.environ.get("SKILL_BASE_HOLD", "1" if ROBOT.base_hold else "0") == "1"
 BASE_HOLD_MAX_M = float(os.environ.get("SKILL_BASE_HOLD_MAX_M", "0.03"))
 BASE_HOLD_MAX_DEG = float(os.environ.get("SKILL_BASE_HOLD_MAX_DEG", "3.0"))
 
@@ -628,6 +634,10 @@ class A2ACtx:
 
     def camera(self, obs, name):
         if STATE.calib is None:
+            # 没有静态标定（G1）：用观测里每帧的内外参（Agent2FootAct 的桥随图像给，optical_to_base_link，源分辨率）
+            cal = ((obs.images or {}).get(name) or {}).get("calibration") if isinstance((obs.images or {}).get(name), dict) else None
+            if isinstance(cal, dict) and cal.get("available") is not False and "optical_to_base_link" in cal and "fx" in cal:
+                return Camera(cal, cal["optical_to_base_link"])
             return None
         key = id(obs)
         if key not in self._cal_cache:
@@ -645,7 +655,7 @@ class A2ACtx:
 
     def waist_limits(self):
         names = self.spec.body_joints
-        j = "idx05_body_joint5"
+        j = ROBOT.waist_yaw_joint
         if j in names:
             return tuple(self.spec.body_limits[names.index(j)])
         return (-math.pi, math.pi)
@@ -657,6 +667,13 @@ class A2ACtx:
         if STATE.nav is None:
             raise L.SkillFailure("no_localization", "navigation module not loaded")
         return STATE.nav._resolve_goal(goal, self.pose_world())
+
+
+def _note_image_sizes(obs):
+    for cam, item in (obs.images or {}).items():
+        cal = item.get("calibration") if isinstance(item, dict) else None
+        if isinstance(cal, dict) and cal.get("width") and cal.get("height"):
+            STATE.image_sizes[cam] = (int(cal["width"]), int(cal["height"]))
 
 
 def _skill_of(wps):
@@ -769,9 +786,9 @@ def _patch():
         nav.NavJob.next_chunk = nav_next
     calib = None
     rc = (a2a_cfg.get("planner") or {}).get("rgb_camera_calibration")
-    if not rc:          # 脚本规划器（参考解）的配置里没有相机标定：从同机型的模型配置里取
-        src = os.environ.get("SKILL_CALIB_FROM") or str(CODE / "configs/agent2act/g2crsb90d_gemini4argon.json")
-        rc = (json.load(open(src)).get("planner") or {}).get("rgb_camera_calibration") if os.path.exists(src) else None
+    if not rc and ROBOT.static_calibration:   # 脚本规划器（参考解）的配置里没有相机标定：从同机型的模型配置里取
+        src = os.environ.get("SKILL_CALIB_FROM") or str(CODE / (ROBOT.calib_from or ""))
+        rc = (json.load(open(src)).get("planner") or {}).get("rgb_camera_calibration") if os.path.isfile(src) else None
     if rc:
         from agent2act.adapters.planners.static_rgb_calibration import StaticRgbCalibration
         calib = StaticRgbCalibration(rc)
@@ -789,14 +806,15 @@ def _patch():
     from agent2act.domain.actions import hold_chunk
     from agent2act.domain.models import ContractError
 
-    responses.BASE_INSTRUCTIONS = responses.BASE_INSTRUCTIONS + SKILL_INSTRUCTIONS(STRICT, ALLOW_BASE_MOVE)
+    responses.BASE_INSTRUCTIONS = responses.BASE_INSTRUCTIONS + SKILL_INSTRUCTIONS(STRICT, ALLOW_BASE_MOVE,
+                                                                                   unsupported=ROBOT.unsupported)
 
     orig_describe = basemod.BaseMotionExecutor.describe
 
     def describe(self):
         d = orig_describe(self)
         try:
-            d["skills"] = skills_context(STATE, STRICT, ALLOW_BASE_MOVE, MAX_CALLS)
+            d["skills"] = skills_context(STATE, STRICT, ALLOW_BASE_MOVE, MAX_CALLS, unsupported=ROBOT.unsupported)
         except Exception as e:                       # 上下文出错不能拖垮规划
             d["skills"] = {"error": f"{type(e).__name__}: {e}"}
         return d
@@ -808,6 +826,13 @@ def _patch():
     def generate(self, observation, decision):
         motion = decision.motion
         wps = motion.get("waypoints") if isinstance(motion, dict) else None
+        if STATE.calib is None:
+            _note_image_sizes(observation)
+        if isinstance(wps, list) and ROBOT.unsupported:
+            for w in wps:
+                bad = sorted(set(w) & set(ROBOT.unsupported)) if isinstance(w, dict) else []
+                if bad:
+                    raise ContractError(f"{bad[0]} is not available on this robot: {ROBOT.unsupported[bad[0]]}")
         if STATE.gt is not None and isinstance(wps, list) and len(wps) == 1 and isinstance(wps[0], dict) \
                 and "navigate_to" in wps[0]:
             g0 = wps[0]["navigate_to"]

@@ -9,7 +9,8 @@ ATOM_LIST = ["navigate_to", "look_at", "reach", "approach", "close_gripper", "op
              "set_posture", "retract", "push_base"]
 
 
-def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
+def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool, unsupported=None) -> str:
+    """unsupported：这个机型没有的原子操作（skills/robot.py），它们的说明不给模型。"""
     lines = ["", "", "SKILLS (skill track)"]
     if strict:
         lines.append(
@@ -116,10 +117,12 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool) -> str:
         "Every skill decision counts toward the episode budget and the episode time limit (skill execution time "
         "counts); plan efficiently. When the task is done, return status complete.",
     ]
+    skip = tuple(f"  {n}:" for n in (unsupported or {}))
+    lines = [ln for ln in lines if not (skip and ln.startswith(skip))]
     return "\n".join(lines) + "\n"
 
 
-def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int) -> dict:
+def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int, unsupported=None) -> dict:
     cfg = state.cfg
     sizes = {}
     if state.calib is not None:
@@ -127,10 +130,13 @@ def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int) -
             k = e["intrinsics"]
             w, h = attached_size(k["width"], k["height"], cfg.image_max_side)
             sizes[cam] = [w, h]
+    else:       # 每帧标定（G1）：最近一帧观测里的源分辨率
+        for cam, (w0, h0) in (getattr(state, "image_sizes", None) or {}).items():
+            sizes[cam] = list(attached_size(w0, h0, cfg.image_max_side))
     out = {
         "waypoint_form": "each waypoint is exactly one {\"<skill>\": {arguments}}; several waypoints = a sequence run in "
                          "order (navigate_to alone)",
-        "available": ATOM_LIST + (["base_move"] if allow_base_move else []),
+        "available": [a for a in ATOM_LIST if a not in (unsupported or {})] + (["base_move"] if allow_base_move else []),
         "direct_pose_control": not strict,
         "image_sizes": sizes,
         "point_forms": ["{\"camera\": name, \"pixel\": [u, v]}", "{\"base\": [x, y, z]}"],

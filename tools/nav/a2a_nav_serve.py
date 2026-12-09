@@ -42,9 +42,23 @@ from navigation.grid import OccupancyGrid  # noqa: E402
 from navigation.navigator import NavParams, Navigator  # noqa: E402
 from navigation.places import Places  # noqa: E402
 from navigation.sources import ObstacleSource, TruthLocalizer, TruthObstacles, compose, relative, wrap  # noqa: E402
+from navigation import legged as LEG  # noqa: E402
+from skills.robot import current as _robot  # noqa: E402
 
+# 腿式（SKILL_ROBOT=g1_dex1）：navigate_to 把目标交给运行器自己的导航（navigation/legged.py），这里不加载栅格、不算外形
+LEGGED = _robot().legged
 MAP = os.environ.get("NAV_MAP") or str(CODE / "configs/nav/maps/kosmo_teahouse")
-PLACES = Places.load(os.environ.get("NAV_PLACES") or CODE / "configs/nav/places/kosmo_teahouse.json")
+
+
+def _load_places():
+    """NAV_PLACES=-（或文件不在）：没有地名表（G1 的生成场景），navigate_to 只接受坐标 / 相对目标 / goal_point。"""
+    p = os.environ.get("NAV_PLACES") or str(CODE / "configs/nav/places/kosmo_teahouse.json")
+    if p in ("-", "none") or not os.path.isfile(p):
+        return Places({})
+    return Places.load(p)
+
+
+PLACES = _load_places()
 # 任务指令里说的“地图上给出的目标点”（12-03：超市 GOTO_POINT / 过门槛 BMK 的指令写“走到地图上的目标点”，但原来模型拿不到这个点）。
 # NAV_GOAL_POINT="x,y,yaw_deg"（地图 / 世界系，yaw 可写 none），由 p110_a2a_episode.sh 从清单的 goal_stance 给
 _gp = [v.strip() for v in os.environ.get("NAV_GOAL_POINT", "").split(",") if v.strip()]
@@ -103,6 +117,28 @@ relative goal, or a base_move.
 """
 
 
+NAV_INSTRUCTIONS_LEGGED = """
+
+NAVIGATION SKILL
+context.execution.base_control.navigation is present: besides base_move you can call a navigation skill.
+A motion decision whose ONLY waypoint is {"navigate_to": <goal>} walks the robot to the goal by itself: the
+walking controller plans a path around the furniture in the scene and reports back when it is done. <goal> is one of:
+  [forward_m, left_m, yaw_rad] — a target relative to the CURRENT pelvis pose, in the current base_link frame
+                    (same convention as base_move, but any distance; the walk goes around obstacles);
+  {"x": <m>, "y": <m>, "yaw_deg": <world heading or null>} — a pose in the world frame of navigation.pose_world;
+  "<place name>"  — when navigation.places lists places;
+  "goal_point"    — when navigation.goal_point is present: the goal point the task instruction refers to.
+Without a final heading the robot ends facing the direction it walked (short moves keep the current heading).
+The waypoint may also carry grippers (keep a grasp closed while carrying). While the skill runs you are not
+asked for decisions; afterwards recent_events contains a "navigation_finished" event with status arrived or
+failed (blocked = it could not get closer, not_reached = still too far after several tries), and the remaining
+error. navigation.pose_world is the pelvis pose (x, y in metres, heading in degrees). Use navigate_to for any trip
+longer than about half a metre; stop with the pelvis about 0.3-0.4 m from a table edge so the arms can reach the
+top. Use base_move only for final adjustments of a few decimetres. A failed navigation is not a reason to stop:
+pick another goal or a base_move.
+"""
+
+
 def _log(**kw):
     if not LOG:
         return
@@ -115,8 +151,8 @@ class NavState:
     """一个 Agent2Act 进程同时只服务一个仿真（一个回合），导航任务放在模块级。"""
 
     def __init__(self):
-        self.grid = OccupancyGrid.load(MAP)
-        urdf = find_urdf()
+        self.grid = None if LEGGED else OccupancyGrid.load(MAP)
+        urdf = None if LEGGED else find_urdf()
         self.fk = UrdfFK(urdf) if urdf else None
         self.loc = TruthLocalizer(TARGETS) if TARGETS else None
         self.obs_src = TruthObstacles(self.loc, None, os.environ.get("NAV_ACTORS_FILE") or None) if self.loc else ObstacleSource()
@@ -266,6 +302,54 @@ class NavJob:
             ch.grippers = [list(self.grippers) for _ in range(ch.steps)]
 
 
+class LeggedNavJob(NavJob):
+    """腿式：每跳发一个 POSE_DELTA 块，桥转成运行器的 base_goal / nav_goal 并等到位（navigation/legged.py）。"""
+
+    def __init__(self, state: NavState, goal, label: str, grippers, obs, spec):
+        self.state, self.goal, self.label, self.grippers = state, goal, label, grippers
+        self.done, self.result, self.chunks, self.t0, self.started = False, None, 0, time.time(), False
+        self.carrying = bool(state.held())
+        self.tuck = False
+        self.params = LEG.LeggedNavParams(**json.loads(os.environ["NAV_LEGGED_PARAMS"])) \
+            if os.environ.get("NAV_LEGGED_PARAMS") else LEG.LeggedNavParams()
+        self.hops, self.hop_start, self.yaw = 0, None, None
+        self.sim_s = 0.0
+        self.nav = None
+
+    def finish(self, status, reason="", info=None):
+        self.done = True
+        p = self.state.pose()
+        err = None
+        if p is not None:
+            d, e = LEG.remaining(p, self.goal)
+            err = {"distance_m": round(d, 3), **({"heading_deg": round(e, 1)} if e is not None else {})}
+        self.result = {"status": status, "reason": reason, "remaining_error": err, "hops": self.hops,
+                       "wall_s": round(time.time() - self.t0, 1)}
+        self.state.last = self.summary()
+        _log(event="job_finished", job=self.state.n_jobs, **self.state.last)
+
+    def next_chunk(self, obs, spec):
+        from agent2act.domain.actions import hold_chunk
+        pose = self.state.pose()
+        what, delta, reason = LEG.decide(pose, self.goal, self.hops, self.hop_start, self.params, self.yaw)
+        if what != "move":
+            self.finish("arrived" if what == "arrived" else "failed", reason)
+            return None
+        if self.yaw is None:
+            self.yaw = LEG.goal_yaw(pose, self.goal, self.params)
+        self.started = True
+        self.hops += 1
+        self.hop_start = tuple(pose)
+        steps = max(1, min(spec.max_chunk_steps, int(math.ceil(self.params.hop_hold_s / spec.dt_s))))
+        ch = hold_chunk(obs, spec, steps=steps)
+        self._grip(ch)
+        ch.base = [list(delta) for _ in range(ch.steps)]
+        ch.metadata.update(compiler="navigate_to", nav_phase="legged_hop", nav_hop=self.hops)
+        self.chunks += 1
+        _log(event="legged_hop", job=self.state.n_jobs, hop=self.hops, pose=list(pose), delta=delta)
+        return ch
+
+
 def _resolve_goal(goal, pose):
     """navigate_to 的目标 → (世界系 (x, y, yaw|None), 标签)。"""
     from agent2act.domain.models import ContractError
@@ -354,7 +438,7 @@ def _patch():
     from agent2act.application import runtime as rtmod
     from agent2act.domain.models import ContractError
 
-    responses.BASE_INSTRUCTIONS = responses.BASE_INSTRUCTIONS + NAV_INSTRUCTIONS
+    responses.BASE_INSTRUCTIONS = responses.BASE_INSTRUCTIONS + (NAV_INSTRUCTIONS_LEGGED if LEGGED else NAV_INSTRUCTIONS)
 
     orig_describe = basemod.BaseMotionExecutor.describe
 
@@ -374,7 +458,7 @@ def _patch():
         motion = decision.motion
         wps = motion.get("waypoints") if isinstance(motion, dict) else None
         if isinstance(wps, list) and len(wps) == 1 and isinstance(wps[0], dict) and wps[0].get("base_move") is not None \
-                and os.environ.get("NAV_BASE_MOVE_CHECK", "1") != "0":
+                and not LEGGED and os.environ.get("NAV_BASE_MOVE_CHECK", "1") != "0":
             _check_base_move(observation, wps[0]["base_move"])
         if not isinstance(wps, list) or not any(isinstance(w, dict) and "navigate_to" in w for w in wps):
             return orig_generate(self, observation, decision)
@@ -389,6 +473,18 @@ def _patch():
         grippers = [float(v) for v in w["grippers"]] if w.get("grippers") is not None else None
         if grippers is None and observation.issued_gripper_targets is not None:
             grippers = list(observation.issued_gripper_targets)
+        if LEGGED:
+            NAV.n_jobs += 1
+            job = LeggedNavJob(NAV, goal, label, grippers, observation, self.spec)
+            _log(event="job_start", job=NAV.n_jobs, goal=goal, label=label, pose=NAV.pose(), legged=True,
+                 carrying=job.carrying)
+            ch = job.next_chunk(observation, self.spec)
+            if ch is None:
+                raise ContractError(f"navigate_to {label}: {job.result['status']} ({job.result['reason']}); "
+                                    "choose another goal or base_move")
+            NAV.pending[NAV.n_jobs] = job
+            ch.metadata["nav_job_id"] = NAV.n_jobs
+            return ch
         fp_now = NAV.footprint()
         x0, x1, y0, y1 = CHASSIS
         tol = 0.06      # 允许伸出底盘投影 6 cm（kosmo 收手姿态右手拿橘子时橘子前缘在 0.41 m）

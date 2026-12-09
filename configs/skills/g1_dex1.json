@@ -1,0 +1,19 @@
+{
+  "_doc": "宇树 G1 29 自由度 + Dex1（g1_dex1，skills/robot.py）。base_link = 骨盆（站立时离地约 0.79 m），所以高度都比 G2 小约 0.8 m。夹爪 0 = 全开（两指约 12 cm）、1 = 全合（G1 运行器 g1-bmk/0.1 的归一化行程）；夹爪中心 = {side}_ee_link +z 0.12 m（Agent2FootAct robots/g1_dex1/g1_dex1_embodiment.json）。收回姿态 = 运行器 / SONIC 的缺省臂姿（tools/g1/loco.py DEFAULT：肩 pitch 0.35、roll ±0.18、肘 0.87），手在身体两侧。肘部离躯干中线：G1 缺省臂姿约 0.18 m、前伸约 0.17 m，躯干半宽约 0.10 m → 下限 0.12。G1 手臂短（肩到夹爪中心约 0.5 m），台面高 0.75 m 时在骨盆系约 z = -0.04。",
+  "tcp_offset": {"left": [0.0, 0.0, 0.12], "right": [0.0, 0.0, 0.12]},
+  "gripper_open": 0.0,
+  "gripper_closed": 1.0,
+  "empty_tol": 0.05,
+  "open_tol": 0.08,
+  "track_tol_m": 0.04,
+  "track_tol_deg": 15.0,
+  "pregrasp_m": 0.10,
+  "lift_m": 0.08,
+  "retract_joints": {"left": [0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0], "right": [0.35, -0.18, 0.0, 0.87, 0.0, 0.0, 0.0]},
+  "carry_free_arm_joints": {"left": [0.35, 0.18, 0.0, 0.87, 0.0, 0.0, 0.0], "right": [0.35, -0.18, 0.0, 0.87, 0.0, 0.0, 0.0]},
+  "carry_tcp": {"left": [0.28, 0.15, 0.12], "right": [0.28, -0.15, 0.12]},
+  "ik_joint_margin": {},
+  "elbow_min_y": 0.12,
+  "door_elbow_min_y": 0.08,
+  "contact_tol_m": 0.08
+}
