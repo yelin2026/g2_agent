@@ -97,7 +97,8 @@ def decision(make, *, instruction: str, reason: str, status: str = "continue",
     d = {"mode": "motion", "instruction": instruction or "-", "reason": reason or "-", "status": status,
          "success_condition": "Verify from the next observation."}
     if status == "continue":
-        d["motion"] = {"waypoints": waypoints or []}
+        # Agent2Act 要求动作决策写明坐标系（12-09 实跑：缺 frame 时三次都被拒，规划预算用完、回合结束）
+        d["motion"] = {"frame": "base_link", "waypoints": waypoints or []}
     if answers:
         d["answers"] = answers
     return make(d)

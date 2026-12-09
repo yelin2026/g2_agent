@@ -72,6 +72,10 @@ def test_extractors():
     assert extract_json('ok {"x": [1, 2], "s": "a{b"} trailing') == {"x": [1, 2], "s": "a{b"}
     assert extract_code("text\n```python\ndef main(robot):\n    pass\n```") == "def main(robot):\n    pass\n"
     assert completion_answers(CTX) == {"task_done": True}
+    from runtimes.common import decision
+    d = decision(ident, instruction="x", reason="y", waypoints=[{"reach": {}}])
+    assert d["motion"] == {"frame": "base_link", "waypoints": [{"reach": {}}]}      # Agent2Act 要求 frame
+    assert "motion" not in decision(ident, instruction="x", reason="y", status="complete")
     assert completion_answers({"answers": {"keys": {"task_done": 1}, "submitted": {"task_done": True}}}) is None
     assert completion_answers({}) is None
 
