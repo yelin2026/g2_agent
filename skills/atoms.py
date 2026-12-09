@@ -559,6 +559,7 @@ def plan_reach_group(ctx, obs, R, followers):
 
     import time as _time
     t0 = _time.monotonic()
+    anchor_ok = {}      # 转角 → 锚点逆解本身解得出的初值数（只记模型给的点本身、规划失败的转角）
     # cuRobo 避障进入（SKILL_CUROBO=1）：这一帧头部深度做障碍，模型给的点、预抓取点附近清空（要碰的东西本身不算障碍）；
     # 拿着东西时手边也清空（手里的东西不在机器人模型里，深度会把它当障碍）
     fp = getattr(ctx, "free_path", None)
@@ -592,6 +593,8 @@ def plan_reach_group(ctx, obs, R, followers):
                                  lift_to_z=(via if via is not None else pre)[2], n=seeds, floors=[None, relaxed])
         except PlanError as e:
             errs.append(f"yaw {yaw:.0f} off {np.linalg.norm(off) * 100:.0f}cm: {e}"[:120])
+            if not np.any(off):
+                anchor_ok[round(float(yaw), 3)] = int(getattr(pl, "last_anchor_ik_ok", -1))
             return None
         segs = plan["segments"]
         cu = getattr(pl.free_path, "stats", None)
@@ -614,9 +617,10 @@ def plan_reach_group(ctx, obs, R, followers):
         rk0 = _reach_rotations(cfg, R)[0][1]
         pre0 = np.asarray(R["pre"], float)
         chk = [pre0] + [np.asarray(p, float) for p, _ in _follower_poses(pre0, rk0, followers)]
+        n_seq = len(chk)                   # 前 n_seq 个是整串可达性检查（_group_reachable）也要解的位姿；via 不在里面
         if rk0[2, 2] < -0.7:
             chk.append(pre0 + UP * cfg.via_above_m)
-        for P0 in chk:
+        for ci, P0 in enumerate(chk):
             miss = position_miss(pl.tcp_pos, home, arm, P0, pl.limits, n_arm=pl.n, rng=pl.rng)
             if miss > cfg.reach_fast_fail_miss_m:
                 P = R["contact"]
@@ -625,7 +629,7 @@ def plan_reach_group(ctx, obs, R, followers):
                                    f"{' / '.join(k for k, _ in followers) or 'moves'}",
                                    tried=["0 candidate arm configurations (IK: the gripper centre cannot reach this point)"],
                                    planning_s=round(_time.monotonic() - t0, 1),
-                                   _fast_fail=True, _position_miss_m=round(miss, 3))   # 下划线开头：只进技能日志，不给模型
+                                   _fast_fail=True, _position_miss_m=round(miss, 3), _miss_in_seq=ci < n_seq)   # 下划线开头：只进技能日志，不给模型
     workers = _plan_workers(cfg)
     # cuRobo 进入（GPU、带状态）不能在 fork 子进程里用 → 开 cuRobo 时串行
     if workers > 1 and pl.free_path is None:
@@ -645,13 +649,16 @@ def plan_reach_group(ctx, obs, R, followers):
                 pl.rng = _random.Random()
                 pl.rng.setstate(states[i])
                 del errs[:]
+                anchor_ok.clear()
                 p = attempt(off, y, rk, n)
-                return p, list(errs)
+                return p, list(errs), dict(anchor_ok)
 
             res = _parallel_attempts(cands, run, workers, t0 + cfg.plan_budget_s)
             for r in res:
                 if r is not None:
                     errs.extend(r[1])
+                    if len(r) > 2:
+                        anchor_ok.update(r[2])
             if any(r is None for r in res):
                 errs.append(f"planning budget {cfg.plan_budget_s:.0f} s used up")
             return [r[0] if r is not None else None for r in res]
@@ -672,7 +679,8 @@ def plan_reach_group(ctx, obs, R, followers):
         raise SkillFailure("ik_unreachable", f"reach: no collision-free configuration of the {arm} arm reaches "
                            f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and then carries out the following "
                            f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4],
-                           planning_s=round(_time.monotonic() - t0, 1), _plan_workers=workers)
+                           planning_s=round(_time.monotonic() - t0, 1), _plan_workers=workers,
+                           _anchor_ik_ok=_anchor_stats(cfg, R, anchor_ok))
     # 1. 模型给的点本身：转角按离当前夹爪姿态从近到远试；有了严格档的解、又超过 plan_good_enough_s 就不再试；总预算 plan_budget_s
     rots = sorted(_reach_rotations(cfg, R), key=lambda yr: rotation_angle(cur_rot, yr[1]))
     found = []
@@ -699,7 +707,25 @@ def plan_reach_group(ctx, obs, R, followers):
     raise SkillFailure("ik_unreachable", f"reach: no collision-free configuration of the {arm} arm reaches "
                        f"[{P[0]:.3f}, {P[1]:.3f}, {P[2]:.3f}] m (base_link) and then carries out the following "
                        f"{' / '.join(k for k, _ in followers) or 'moves'}", tried=errs[:4],
-                       planning_s=round(_time.monotonic() - t0, 1))
+                       planning_s=round(_time.monotonic() - t0, 1), _anchor_ik_ok=_anchor_stats(cfg, R, anchor_ok))
+
+
+def _anchor_stats(cfg, R, anchor_ok):
+    """每个候选转角（_reach_rotations 的顺序）锚点逆解解得出的初值数；有转角没算到（串行时预算截断）就记 None。"""
+    return [anchor_ok.get(round(float(y), 3)) for y, _ in _reach_rotations(cfg, R)]
+
+
+def _skip_group_check(f) -> bool:
+    """规划失败后能不能不做整串可达性检查（_group_reachable，每次约 6–7 s）、直接判 ik_unreachable：
+    - 所有候选转角在规划里都算过，且接触点（锚点）在每个转角下 1 个完整 + 60 个快速初值的逆解一个都解不出
+      （_group_reachable 要求接触点在某个转角下用 11 个初值完整逆解解得出）；或
+    - 位置快速失败（离可达空间超过 reach_fast_fail_miss_m）的那个位置在整串检查要解的位姿里（不是 via）。
+    近似，不是逐位相同：12-09 两轮影子回放（SKILL_IK_FASTFAIL=shadow，8 个回合）55 次规划失败，预测“够不着”的 44 次
+    整串检查全判够不着，4 次整串检查判“够得着”（退回直线移动）的都没被预测成够不着。"""
+    if f.details.get("_fast_fail") and f.details.get("_miss_in_seq"):
+        return True
+    st = f.details.get("_anchor_ik_ok")
+    return bool(st) and all(v == 0 for v in st)
 
 
 def _group_reachable(ctx, obs, R, followers) -> bool:
@@ -763,7 +789,7 @@ def atom_reach(ctx, R, job, obs):
     cfg, arm = ctx.cfg, R["arm"]
     grip = None if R["holding"] else cfg.gripper_open
     followers = job.followers_of(R)
-    plan, fallback_reason = None, None
+    plan, fallback_reason, fallback_shadow = None, None, None
     if getattr(ctx, "planner", None) is not None:
         try:
             plan = plan_reach_group(ctx, obs, R, followers or _virtual_followers(R))
@@ -771,9 +797,27 @@ def atom_reach(ctx, R, job, obs):
             # 联合规划找不到满足约束（肘部朝外、进入不下探）的整串：只有每个位姿本身都有逆解时，才退回逐段末端直线移动
             # （同旧版开门，12-01 K01 L1–L3 靠这条路成功），后面的动作各自从当时的姿态规划；结果里标出来。
             # 有位姿根本够不着 → 照样 ik_unreachable、一步都不执行
-            if not _group_reachable(ctx, obs, R, followers or _virtual_followers(R)):
+            import os as _os
+            import time as _time
+            # SKILL_IK_FASTFAIL：1（缺省，12-09）预测够不着就不做整串检查；shadow 两边都算、记进技能日志；0 原行为
+            mode = _os.environ.get("SKILL_IK_FASTFAIL", "1")
+            pred = f.reason == "ik_unreachable" and _skip_group_check(f)
+            if mode == "1" and pred:
+                f.details["_group_check"] = "skipped"
+                raise
+            t_g = _time.monotonic()
+            ok = _group_reachable(ctx, obs, R, followers or _virtual_followers(R))
+            if mode == "shadow":
+                shadow = {"pred_unreachable": pred, "group_reachable": ok, "group_s": round(_time.monotonic() - t_g, 1)}
+            else:
+                shadow = None
+            if not ok:
+                if shadow:
+                    f.details["_ff_shadow"] = shadow
+                f.details["_group_s"] = round(_time.monotonic() - t_g, 1)
                 raise
             fallback_reason = f.message
+            fallback_shadow = shadow
     if plan is not None:
         rot, pre = plan["rot"], plan["pre"]
         for ch in rows_chunks(ctx, obs, arm, plan["entry"], cfg.joint_row_s, grip):
@@ -801,6 +845,8 @@ def atom_reach(ctx, R, job, obs):
         obs = yield ch
         info = {"plan": {"tier": "cartesian_fallback", "joint_plan_failure": fallback_reason}} \
             if fallback_reason else {}
+        if fallback_shadow:
+            info["_ff_shadow"] = fallback_shadow
     check_arrival(ctx, obs, arm, pre, rot, "reach", tol_m=cfg.track_tol_m * 1.5)
     R["rot_used"] = rot
     mem = _memory(ctx)

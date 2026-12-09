@@ -183,12 +183,18 @@ class ArmPlanner:
             seeds.append(q)
         pa, Ra = poses[anchor]
         cands, seen, errs = [], set(), []
+        # 锚点（接触点）有几个初值逆解本身解得出（不管关节余量 / 肘部约束）：reach 失败时用来判断整串可达性检查还要不要做
+        # （skills/atoms.atom_reach，SKILL_IK_FASTFAIL）
+        self.last_anchor_ik_ok = 0
         for si, seed in enumerate(seeds):
             try:
                 qa = self.solve(pa, Ra, seed, side, quick=si > 0)
             except PlanError as e:
+                if not str(e).startswith("IK:"):
+                    self.last_anchor_ik_ok += 1
                 errs.append(str(e)[:80])
                 continue
+            self.last_anchor_ik_ok += 1
             key = tuple(round(v, 1) for v in qa[s])
             if key in seen:
                 continue
