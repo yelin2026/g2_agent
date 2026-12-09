@@ -90,6 +90,16 @@ def _log(**kw):
         f.write(json.dumps(kw, ensure_ascii=False, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o)) + "\n")
 
 
+def _argv_config_path():
+    a = sys.argv
+    for i, x in enumerate(a):
+        if x == "--config" and i + 1 < len(a):
+            return a[i + 1]
+        if x.startswith("--config="):
+            return x.split("=", 1)[1]
+    return None
+
+
 def _argv_config() -> dict:
     a = sys.argv
     for i, x in enumerate(a):
@@ -1005,6 +1015,14 @@ def _patch():
         return orig_handle(self, request)
 
     sesmod.AgentSession.handle = handle
+
+    # 运行方式（runtimes/：hierarchical 分层规划、code_policy 代码生成）：配置旁边有 <名字>.runtime.json 才装，
+    # 把 Agent2Act 的规划器包一层；没有这个文件时 A 轨完全不变
+    from runtimes import load_sidecar
+    rt_cfg = load_sidecar(_argv_config_path())
+    if rt_cfg:
+        from runtimes.agent2act_hook import install as install_runtime
+        install_runtime(rtmod, rt_cfg, log=_log, last_result=lambda: STATE.last)
 
 
 if __name__ == "__main__":
