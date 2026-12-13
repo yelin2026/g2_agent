@@ -144,6 +144,9 @@ def test_legged_open_loop_without_localization():
     what, d, why = LEG.decide(None, None, 0, None, P, open_loop=[1.2, 0.0, 0.3])
     assert (what, d, why) == ("move", [1.2, 0.0, 0.3], "open_loop")
     assert LEG.decide(None, None, 1, None, P, open_loop=[1.2, 0.0, 0.3])[0] == "arrived"
+    # 一跳之后定位出现了（钩子开始写位姿文件）：开环任务没有世界系目标，照样算走完，不去算剩余距离
+    assert LEG.decide((1.0, 0.1, 0.3), None, 1, (0.0, 0.0, 0.0), P, open_loop=[1.2, 0.0, 0.3])[0] == "arrived"
+    assert LEG.decide((0.0, 0.0, 0.0), None, 0, None, P, open_loop=[1.2, 0.0, 0.3])[1] == [1.2, 0.0, 0.3]
     # 没有定位、也不是相对目标：照旧失败
     assert LEG.decide(None, (1.0, 0.0, None), 0, None, P)[:3:2] == ("failed", "no_localization")
 

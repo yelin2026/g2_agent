@@ -53,7 +53,8 @@ def decide(pose: Optional[Sequence[float]], goal: Sequence[Optional[float]], hop
     fixed_yaw：第一跳定下来的终点朝向（没给朝向时按第一跳的行进方向，后面几跳不再变）。
     open_loop：没有定位时的相对目标（本体系 POSE_DELTA）。发一跳就交给运行器闭环走完，自己不判到没到（回合开头
     判定钩子还没写出位姿文件时用）。"""
-    if pose is None and open_loop is not None:
+    if open_loop is not None:
+        # 开环任务没有世界系目标（goal 为 None），和有没有定位无关：发一跳就交给运行器闭环走完
         return ("move", list(open_loop), "open_loop") if hops == 0 else ("arrived", None, "open_loop")
     if pose is None:
         return "failed", None, "no_localization"
