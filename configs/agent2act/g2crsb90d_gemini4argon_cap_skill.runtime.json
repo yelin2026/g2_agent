@@ -1,0 +1,4 @@
+{
+ "runtime": "code_policy",
+ "_doc": "runtimes/：见 runtimes/__init__.py。规划 / 核验 / 写程序用本配置的 Gemini 4 Argon（同一代理）"
+}
