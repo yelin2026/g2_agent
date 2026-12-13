@@ -154,7 +154,8 @@ class NavState:
         self.grid = None if LEGGED else OccupancyGrid.load(MAP)
         urdf = None if LEGGED else find_urdf()
         self.fk = UrdfFK(urdf) if urdf else None
-        self.loc = TruthLocalizer(TARGETS) if TARGETS else None
+        # 回合最初的几次决策可能还没有真值文件（钩子每几个判定步写一次）：第一次读等一会儿（NAV_LOC_WAIT_S，缺省 8 s）
+        self.loc = TruthLocalizer(TARGETS, first_wait_s=float(os.environ.get("NAV_LOC_WAIT_S", "8"))) if TARGETS else None
         self.obs_src = TruthObstacles(self.loc, None, os.environ.get("NAV_ACTORS_FILE") or None) if self.loc else ObstacleSource()
         self.job = None
         self.pending = {}          # 本次决策生成的候选导航任务（五候选执行器会对每个候选都生成一次），按下发的那段选
@@ -234,8 +235,10 @@ class NavJob:
         self.started = False
 
     def summary(self):
-        return {"goal": self.label, "goal_world": [round(self.goal[0], 3), round(self.goal[1], 3),
-                                                   None if self.goal[2] is None else round(math.degrees(self.goal[2]), 1)],
+        return {"goal": self.label,
+                "goal_world": None if self.goal is None else
+                [round(self.goal[0], 3), round(self.goal[1], 3),
+                 None if self.goal[2] is None else round(math.degrees(self.goal[2]), 1)],
                 **(self.result or {}), "chunks": self.chunks, "carrying": self.carrying}
 
     def finish(self, status, reason="", info=None):
@@ -305,8 +308,9 @@ class NavJob:
 class LeggedNavJob(NavJob):
     """腿式：每跳发一个 POSE_DELTA 块，桥转成运行器的 base_goal / nav_goal 并等到位（navigation/legged.py）。"""
 
-    def __init__(self, state: NavState, goal, label: str, grippers, obs, spec):
+    def __init__(self, state: NavState, goal, label: str, grippers, obs, spec, open_loop=None):
         self.state, self.goal, self.label, self.grippers = state, goal, label, grippers
+        self.open_loop = open_loop     # 没有定位时的相对目标（本体系）：发一跳交给运行器闭环走
         self.done, self.result, self.chunks, self.t0, self.started = False, None, 0, time.time(), False
         self.carrying = bool(state.held())
         self.tuck = False
@@ -320,7 +324,7 @@ class LeggedNavJob(NavJob):
         self.done = True
         p = self.state.pose()
         err = None
-        if p is not None:
+        if p is not None and self.goal is not None:
             d, e = LEG.remaining(p, self.goal)
             err = {"distance_m": round(d, 3), **({"heading_deg": round(e, 1)} if e is not None else {})}
         self.result = {"status": status, "reason": reason, "remaining_error": err, "hops": self.hops,
@@ -331,22 +335,24 @@ class LeggedNavJob(NavJob):
     def next_chunk(self, obs, spec):
         from agent2act.domain.actions import hold_chunk
         pose = self.state.pose()
-        what, delta, reason = LEG.decide(pose, self.goal, self.hops, self.hop_start, self.params, self.yaw)
+        what, delta, reason = LEG.decide(pose, self.goal, self.hops, self.hop_start, self.params, self.yaw,
+                                         open_loop=self.open_loop)
         if what != "move":
             self.finish("arrived" if what == "arrived" else "failed", reason)
             return None
-        if self.yaw is None:
+        if pose is not None and self.yaw is None and self.goal is not None:
             self.yaw = LEG.goal_yaw(pose, self.goal, self.params)
         self.started = True
         self.hops += 1
-        self.hop_start = tuple(pose)
+        self.hop_start = tuple(pose) if pose is not None else None
         steps = max(1, min(spec.max_chunk_steps, int(math.ceil(self.params.hop_hold_s / spec.dt_s))))
         ch = hold_chunk(obs, spec, steps=steps)
         self._grip(ch)
         ch.base = [list(delta) for _ in range(ch.steps)]
         ch.metadata.update(compiler="navigate_to", nav_phase="legged_hop", nav_hop=self.hops)
         self.chunks += 1
-        _log(event="legged_hop", job=self.state.n_jobs, hop=self.hops, pose=list(pose), delta=delta)
+        _log(event="legged_hop", job=self.state.n_jobs, hop=self.hops, pose=list(pose) if pose is not None else None,
+             delta=delta, open_loop=self.open_loop is not None)
         return ch
 
 
@@ -469,13 +475,21 @@ def _patch():
         if extra:
             raise ContractError(f"a navigate_to waypoint accepts only grippers besides navigate_to, not {sorted(extra)}")
         NAV.obs_joints, NAV.obs_body = list(observation.joints[:14]), list(observation.body or [])
-        goal, label = _resolve_goal(w["navigate_to"], NAV.pose())
+        # 腿式、还没有定位（回合开头判定钩子还没写出位姿文件）、目标是相对本体给的：开环发一跳，由运行器闭环走完
+        open_loop = None
+        g0 = w["navigate_to"]
+        if LEGGED and NAV.pose() is None and isinstance(g0, (list, tuple)) and len(g0) == 3 \
+                and all(isinstance(v, (int, float)) for v in g0):
+            open_loop = [float(v) for v in g0]
+            goal, label = None, f"relative[{g0[0]:.2f},{g0[1]:.2f},{g0[2]:.2f}]"
+        else:
+            goal, label = _resolve_goal(g0, NAV.pose())
         grippers = [float(v) for v in w["grippers"]] if w.get("grippers") is not None else None
         if grippers is None and observation.issued_gripper_targets is not None:
             grippers = list(observation.issued_gripper_targets)
         if LEGGED:
             NAV.n_jobs += 1
-            job = LeggedNavJob(NAV, goal, label, grippers, observation, self.spec)
+            job = LeggedNavJob(NAV, goal, label, grippers, observation, self.spec, open_loop=open_loop)
             _log(event="job_start", job=NAV.n_jobs, goal=goal, label=label, pose=NAV.pose(), legged=True,
                  carrying=job.carrying)
             ch = job.next_chunk(observation, self.spec)

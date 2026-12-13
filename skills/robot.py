@@ -25,6 +25,9 @@ class RobotProfile:
     # 这个机型没有的原子操作 → 给模型的原因
     unsupported: Dict[str, str] = field(default_factory=dict)
     base_hold: bool = True                 # 技能执行时每块带 POSE_DELTA 把底盘拉回（只对轮式有意义）
+    # 严格模式下单个 base_move 路点的平移上限。G2 的 0.3 m 是轮式的限速保护（12-03 过门槛翻车）；G1 的 base_move 到桥那边
+    # 变成运行器的 base_goal / nav_goal，由运行器闭环走、按场景碰撞体绕障并限速，所以放宽到 1.5 m（再远才要求用 navigate_to）
+    base_move_max_m: float = 0.3
     static_calibration: bool = True        # 相机标定来自 Agent2Act 配置的 rgb_camera_calibration（否则用每帧观测里的）
     calib_from: Optional[str] = None       # 脚本规划器（参考解）没有标定时从哪个模型配置取
 
@@ -36,7 +39,7 @@ PROFILES = {
         "g1_dex1", "configs/skills/g1_dex1.json", "waist_yaw_joint", legged=True,
         unsupported={"set_posture": "this robot has no body lift; squat is not available as a skill",
                      "push_base": "this robot does not push carts"},
-        base_hold=False, static_calibration=False),
+        base_hold=False, static_calibration=False, base_move_max_m=1.5),
 }
 
 

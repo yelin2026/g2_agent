@@ -9,14 +9,16 @@ ATOM_LIST = ["navigate_to", "look_at", "reach", "approach", "close_gripper", "op
              "set_posture", "retract", "push_base"]
 
 
-def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool, unsupported=None) -> str:
-    """unsupported：这个机型没有的原子操作（skills/robot.py），它们的说明不给模型。"""
+def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool, unsupported=None, base_move_max_m: float = 0.3) -> str:
+    """unsupported：这个机型没有的原子操作（skills/robot.py），它们的说明不给模型。
+    base_move_max_m：单个 base_move 路点的平移上限（按机型）。"""
     lines = ["", "", "SKILLS (skill track)"]
     if strict:
         lines.append(
             "In this benchmark you control the robot ONLY through atomic skills. Direct end-effector poses "
             "(left_pose / right_pose), waist_yaw and raw gripper commands are rejected"
-            + ("; base_move remains available for small base corrections (at most 0.3 m per waypoint; use navigate_to for anything longer)." if allow_base_move else ".")
+            + (f"; base_move remains available for base corrections (at most {base_move_max_m:.2f} m per waypoint; "
+               "use navigate_to for anything longer)." if allow_base_move else ".")
         )
     lines += [
         "A motion decision whose waypoints are skills, each waypoint exactly one {\"<skill>\": {arguments}}, runs those "
@@ -122,7 +124,8 @@ def SKILL_INSTRUCTIONS(strict: bool, allow_base_move: bool, unsupported=None) ->
     return "\n".join(lines) + "\n"
 
 
-def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int, unsupported=None) -> dict:
+def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int, unsupported=None,
+                   base_move_max_m: float = 0.3) -> dict:
     cfg = state.cfg
     sizes = {}
     if state.calib is not None:
@@ -144,6 +147,8 @@ def skills_context(state, strict: bool, allow_base_move: bool, max_calls: int, u
         "failed_decisions_this_episode": state.failures,
         "last_result": state.last,
     }
+    if allow_base_move:
+        out["base_move_max_m"] = round(base_move_max_m, 2)
     if max_calls:
         out["decision_budget"] = max_calls
     return out

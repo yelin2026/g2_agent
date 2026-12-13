@@ -52,8 +52,8 @@ LOG = os.environ.get("SKILL_LOG", "")
 STRICT = os.environ.get("SKILL_STRICT", "1") != "0"
 ALLOW_BASE_MOVE = os.environ.get("SKILL_ALLOW_BASE_MOVE", "1") != "0"
 # base_move 只给小修正：12-03 超市过门槛 BMK 里模型一步 base_move 1.5 m（绕过限速分段的 navigate_to），底盘 0.75 m/s 冲门槛翻车。
-# 严格模式下单个路点平移超过 SKILL_BASE_MOVE_MAX_M（缺省 0.3 m）就退回，让模型改用 navigate_to
-BASE_MOVE_MAX_M = float(os.environ.get("SKILL_BASE_MOVE_MAX_M", "0.3"))
+# 严格模式下单个路点平移超过 SKILL_BASE_MOVE_MAX_M（缺省按机型，skills/robot.py：G2 0.3 m、G1 1.5 m）就退回，让模型改用 navigate_to
+BASE_MOVE_MAX_M = float(os.environ.get("SKILL_BASE_MOVE_MAX_M") or ROBOT.base_move_max_m)
 MAX_CALLS = int(os.environ.get("SKILL_MAX_CALLS", "0") or 0)
 ALLOW_GT_ARGS = os.environ.get("SKILL_ALLOW_GT_ARGS", "0") == "1"
 SKILL_KEYS = set(A.ATOMS)
@@ -807,14 +807,16 @@ def _patch():
     from agent2act.domain.models import ContractError
 
     responses.BASE_INSTRUCTIONS = responses.BASE_INSTRUCTIONS + SKILL_INSTRUCTIONS(STRICT, ALLOW_BASE_MOVE,
-                                                                                   unsupported=ROBOT.unsupported)
+                                                                                   unsupported=ROBOT.unsupported,
+                                                                                   base_move_max_m=BASE_MOVE_MAX_M)
 
     orig_describe = basemod.BaseMotionExecutor.describe
 
     def describe(self):
         d = orig_describe(self)
         try:
-            d["skills"] = skills_context(STATE, STRICT, ALLOW_BASE_MOVE, MAX_CALLS, unsupported=ROBOT.unsupported)
+            d["skills"] = skills_context(STATE, STRICT, ALLOW_BASE_MOVE, MAX_CALLS, unsupported=ROBOT.unsupported,
+                                         base_move_max_m=BASE_MOVE_MAX_M)
         except Exception as e:                       # 上下文出错不能拖垮规划
             d["skills"] = {"error": f"{type(e).__name__}: {e}"}
         return d

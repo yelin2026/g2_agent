@@ -139,6 +139,35 @@ def test_g1_arm_points(tmp_path):
     assert np.allclose(p[2], [0.3, 0.1, 0.3]) and p[3][2] < 0.25
 
 
+def test_legged_open_loop_without_localization():
+    """回合开头还没有位姿文件：相对目标开环发一跳，由运行器闭环走完；再被调用就算走完。"""
+    what, d, why = LEG.decide(None, None, 0, None, P, open_loop=[1.2, 0.0, 0.3])
+    assert (what, d, why) == ("move", [1.2, 0.0, 0.3], "open_loop")
+    assert LEG.decide(None, None, 1, None, P, open_loop=[1.2, 0.0, 0.3])[0] == "arrived"
+    # 没有定位、也不是相对目标：照旧失败
+    assert LEG.decide(None, (1.0, 0.0, None), 0, None, P)[:3:2] == ("failed", "no_localization")
+
+
+def test_base_move_cap_per_robot():
+    assert RB.current("g2crsb90d").base_move_max_m == 0.3
+    assert RB.current("g1_dex1").base_move_max_m == 1.5
+    txt = SKILL_INSTRUCTIONS(True, True, base_move_max_m=1.5)
+    assert "at most 1.50 m per waypoint" in txt
+    ctx = skills_context(_State(), True, True, 0, base_move_max_m=1.5)
+    assert ctx["base_move_max_m"] == 1.5
+    assert "base_move_max_m" not in skills_context(_State(), True, False, 0)
+
+
+def test_truth_localizer_waits_once(tmp_path, monkeypatch):
+    from navigation.sources import TruthLocalizer
+    f = tmp_path / "targets.json"
+    loc = TruthLocalizer(str(f), first_wait_s=0.5)
+    assert loc.pose() is None                      # 一直没有文件：等满就放弃
+    f.write_text(json.dumps({"base": {"pos": [1.0, 2.0, 0.8], "rot": [[0, -1, 0], [1, 0, 0], [0, 0, 1]]}}))
+    p = loc.pose()
+    assert p is not None and abs(p[0] - 1.0) < 1e-9 and abs(p[2] - math.pi / 2) < 1e-6
+
+
 def test_arm_profiles_keys():
     assert set(ARM_PROFILES) == {"g2crsb90d", "g1_dex1"}
     assert len(ARM_PROFILES["g1_dex1"]["left"]) == 7 and len(ARM_PROFILES["g1_dex1"]["body"]) == 3

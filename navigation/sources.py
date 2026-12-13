@@ -61,13 +61,22 @@ class Localizer:
 
 
 class TruthLocalizer(Localizer):
-    def __init__(self, path: str, max_age_s: float = 5.0):
+    def __init__(self, path: str, max_age_s: float = 5.0, first_wait_s: float = 0.0):
         self.path = path
         self.max_age_s = max_age_s
+        # 第一次读等多久（钩子每几个判定步才写一次，回合最初的几次决策可能还没有文件；0 = 不等）
+        self.first_wait_s = first_wait_s
+        self._waited = False
         self.last: Optional[dict] = None
 
     def read(self) -> Optional[dict]:
         tg = read_json(self.path)
+        if tg is None and self.last is None and self.first_wait_s > 0 and not self._waited:
+            self._waited = True
+            t0 = time.time()
+            while tg is None and time.time() - t0 < self.first_wait_s:
+                time.sleep(0.2)
+                tg = read_json(self.path)
         if tg and "base" in tg:
             self.last = tg
         return self.last
