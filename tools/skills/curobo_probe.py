@@ -11,11 +11,13 @@ import site
 import sys
 import time
 
-SIM = os.environ.get("BMKGEN_SIM", "/mnt/training/robot_learning/users/yelin/sim")
+SIM = os.environ.get("BMKGEN_SIM", "/data/sim")
 CUROBO_DIR = os.environ.get("CUROBO_DIR", f"{SIM}/opt/curobo_py312")
 sys.path.insert(0, CUROBO_DIR)
 site.addsitedir(CUROBO_DIR)
-GENIE_DC = os.environ.get("GENIE_DC", f"{SIM}/rootfs/workspace/source/data_collection")
+GENIE_DC = os.environ.get("GENIE_DC") or next((d for d in ("/workspace/source/data_collection",
+                                                         f"{SIM}/rootfs/workspace/source/data_collection")
+                                                if os.path.isdir(d)), "/workspace/source/data_collection")
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402

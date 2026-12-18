@@ -21,9 +21,11 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-SIM = os.environ.get("BMKGEN_SIM", "/mnt/training/robot_learning/users/yelin/sim")
+SIM = os.environ.get("BMKGEN_SIM", "/data/sim")
 CUROBO_DIR = os.environ.get("CUROBO_DIR", f"{SIM}/opt/curobo_py312")
-GENIE_DC = os.environ.get("GENIE_DC", f"{SIM}/rootfs/workspace/source/data_collection")
+GENIE_DC = os.environ.get("GENIE_DC") or next((d for d in ("/workspace/source/data_collection",
+                                                         f"{SIM}/rootfs/workspace/source/data_collection")
+                                                if os.path.isdir(d)), "/workspace/source/data_collection")
 ROBOT_YML = f"{GENIE_DC}/config/curobo/v2/configs/robot/G2_crsB_90D_dual.yml"
 # 躯干碰撞球：genie 配置只有 2 个 r=0.079 的球，实际躯干宽 33 cm、深 35 cm；12-03 K01 L0/L4 左手转过来时夹爪
 # 刮到躯干被卡住（cuRobo 模型里离躯干还有 3.9 cm）。用仿真机器人 USD 的躯干凸包拟合的 16 个球替换；

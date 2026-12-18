@@ -6,7 +6,7 @@
 #   bash tools/skills/install_curobo.sh [安装目录]
 # 装完会自检：导入 + 在 GPU 上建一个 G2 规划器、空场景规划一次（tools/skills/curobo_probe.py）。
 #
-# 坑（2026-12-03 在 mm-dev4b 上踩的）：
+# 坑（2026-12-03 实测）：
 #   - 不用 nvcc：cuRobo v2 的核函数走 warp / NVRTC，pip 装纯 Python 包即可
 #   - setuptools_scm 10 要 vcs_versioning，装不上 → 构建时用 8.x（放单独目录，只在构建时进 PYTHONPATH）
 #   - cuda-bindings：Isaac 自带 12.9.x，新版 cuda-core 要更新的 bindings → 固定 cuda-core==0.7.0（和 12.9 兼容）
@@ -14,7 +14,7 @@
 #   - 运行时 torch 和 warp 各 dlopen 一份 libcuda（镜像 rootfs 一份、/usr/lib 一份）→ warp CUDA error 304：
 #     进程要 LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libcuda.so.1（回合脚本 SKILL_CUROBO=1 时自动加）
 set -euo pipefail
-SIM=${BMKGEN_SIM:-/mnt/training/robot_learning/users/yelin/sim}
+SIM=${BMKGEN_SIM:-/data/sim}
 T=${1:-${CUROBO_DIR:-$SIM/opt/curobo_py312}}
 SRC=${CUROBO_SRC:-$(dirname "$T")/curobo_src}
 BUILD=${CUROBO_BUILD:-$(dirname "$T")/curobo_build}
