@@ -1,4 +1,4 @@
-# g2_agent 和评测 / 仿真的接口
+# eval_agent 和评测 / 仿真的接口
 
 Agent 进程（`tools/skills/a2a_skill_serve.py`，Agent2Act + 技能）和外部只通过**环境变量**和**几个文件**打交道，不 import 评测代码。
 
@@ -39,4 +39,4 @@ Agent 进程（`tools/skills/a2a_skill_serve.py`，Agent2Act + 技能）和外�
 
 ## 4. 版本
 
-评测仓库以子模块引用本仓库并固定提交号；每个 run 的 `run_config.json` 记 `g2_agent_commit`。技能改动会改变评测成绩，跨版本比较前先看这个字段。
+评测仓库以子模块引用本仓库并固定提交号；每个 run 的 `run_config.json` 记 `eval_agent_commit`。技能改动会改变评测成绩，跨版本比较前先看这个字段。

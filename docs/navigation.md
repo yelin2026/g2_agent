@@ -209,7 +209,7 @@ bash tools/nav/p110_a2a_nav.sh g2crsb90d_gemini4argon.json configs/kosmo_g2m/ope
 ## 5. 结果（2026-11-28，P110，Isaac Sim 6.2 + genie_sim，移动版 G2）
 
 所有数字都来自仿真回合（判定钩子 states.jsonl / result.json），每个用例 1 回合。
-- 输出在 P110 `/mnt/data/yelin/sim/out/<run>/`；
+- 输出在 `$SIM_ROOT/out/<run>/`；
 - 汇总：`python3 tools/nav/summarize.py <run 目录>`。
 
 ### 5.1 超市导航 BMK（12 个用例）
